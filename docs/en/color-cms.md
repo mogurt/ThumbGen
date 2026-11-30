@@ -12,7 +12,9 @@ thumbgen convert frame.exr --output preview.jpg --ocio-config config.ocio --inpu
 
 Replace `DISPLAY` and `VIEW` with names from your configuration and set them together. Configuration priority is `--ocio-config`, then the `OCIO` environment variable, then the built-in configuration. Choose `--ocio-config ocio://default` to explicitly use the built-in one.
 
-Input space comes from `--input-space` first, otherwise file metadata. With no suitable metadata, EXR/HDR is assumed linear and other images sRGB, with a warning. EXR does not necessarily mean ACEScg; declare a known project space explicitly.
+Input space comes from `--input-space` first, otherwise file metadata. When metadata is absent, ThumbGen assumes `linear` for EXR/HDR and `sRGB` for other images and issues a warning. For untagged EXR color previews, including explicit `--deep-mode flatten`, a custom config that cannot resolve `linear` uses its validated `scene_linear` role. The warning names the assumed space. Declare the input space explicitly when you know it.
+
+EXR color previews use an explicit display and view when supplied, then a resolvable `sRGB` output mapping. When a custom config lacks that mapping and no display or view was requested, ThumbGen uses the config's active default display and the default view for the working space after resize. This also applies when the input space is explicit. The result reports the effective names in `colour.display` and `colour.view`. If the selected view needs a missing LUT, conversion fails and the error identifies the LUT.
 
 ## Embedded ICC
 

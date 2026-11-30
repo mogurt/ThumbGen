@@ -26,7 +26,8 @@ for name in ('exe','probe-exe','runtime-dir','schema-dir'):
     parser.add_argument('--'+name,type=Path,required=True)
 args,remaining=parser.parse_known_args()
 env=dict(os.environ)
-env.pop('OCIO',None)
+for variable in ('OCIO','OCIO_ACTIVE_DISPLAYS','OCIO_ACTIVE_VIEWS'):
+    env.pop(variable,None)
 key='PATH' if os.name=='nt' else 'LD_LIBRARY_PATH'
 env[key]=str(args.runtime_dir.resolve())+os.pathsep+env.get(key,'')
 validator=Draft202012Validator(json.loads((args.schema_dir/'protocol-v1.schema.json').read_text(encoding='utf-8')))
@@ -59,6 +60,14 @@ def read_png(path):
 
 def chunk(tag,data):
     return struct.pack('>I',len(data))+tag+data+struct.pack('>I',zlib.crc32(tag+data)&0xffffffff)
+
+def png_chunk_types(path):
+    data=path.read_bytes()
+    position=8
+    while position<len(data):
+        size,kind=struct.unpack_from('>I4s',data,position)
+        yield kind
+        position+=size+12
 
 def profile(grey=False,gamma=1):
     """Small ICC v2 RGB monitor matrix profile: D50 PCS, unit TRCs.
@@ -203,6 +212,7 @@ file_rules:
 displays:
   Preview:
     - !<View> {name: Standard, colorspace: Project Output}
+    - !<View> {name: Linear Preview, colorspace: working}
 colorspaces:
   - !<ColorSpace> {name: working, aliases: [linear, lin_rec709_scene], bitdepth: 32f, isdata: false}
   - !<ColorSpace>
@@ -403,17 +413,126 @@ colorspaces:
         exr=self.root/'frame.exr'
         self.run_json(args.probe_exe,['--write-exr',exr])
         override=self.fixture('override.png',png(profile(gamma=2)))
-        for path,options,expected in [(exr,[],(128,128,128)),(override,['--input-space','linear'],(128,181,221))]:
-            with self.subTest(path=path.name):
+        for path,options,expected,display,view in [
+            (exr,[],(128,128,128),'',''),
+            (exr,['--display','Preview','--view','Linear Preview'],(64,64,64),'Preview','Linear Preview'),
+            (override,['--input-space','linear'],(128,181,221),'',''),
+        ]:
+            with self.subTest(path=path.name,view=view):
                 result=self.convert_config(path,*options,ocio=config)
                 self.assertEqual(result['colour']['config_basis'],'environment')
                 self.assertEqual(result['colour']['ocio_config'],str(config))
                 self.assertEqual(result['colour']['working_space'],'working')
-                self.assertEqual(result['colour']['output_space'],'Project Output')
+                self.assertEqual(result['colour']['input_requested'],'linear')
+                self.assertEqual(result['colour']['output_space'],'' if display else 'Project Output')
+                self.assertEqual(result['colour']['display'],display)
+                self.assertEqual(result['colour']['view'],view)
                 self.assertNotIn('icc',result['colour'])
                 for pixel in read_png(self.target)[2]:
                     for actual,wanted in zip(pixel,expected):self.assertLessEqual(abs(actual-wanted),1)
                 self.target.unlink()
+    def exr_config(self,version,missing_lut=False):
+        # Distinct transforms for display/view, input metadata and override.
+        # In v2, the first active view applies only to Tagged Input. Resized
+        # pixels reach the display processor in Camera Linear for every input.
+        version_settings={1:'',2:'''file_rules:
+  - !<Rule> {name: Default, colorspace: Camera Linear}
+viewing_rules:
+  - !<Rule> {name: Tagged only, colorspaces: [Tagged Input]}
+'''}
+        rule=', rule: Tagged only' if version==2 else ''
+        active_views='[Alternate, Standard, Side]' if version==2 else '[Standard, Alternate, Side]'
+        to_reference='to_reference' if version==1 else 'to_scene_reference'
+        from_reference='from_reference' if version==1 else 'from_scene_reference'
+        preview_transform=('!<FileTransform> {src: missing-preview.cube}' if missing_lut else
+                           '!<ExponentTransform> {value: [0.5, 0.5, 0.5, 1]}')
+        return self.fixture('exr.ocio',f'''ocio_profile_version: {version}
+search_path: .
+roles:
+  default: Camera Linear
+  scene_linear: Camera Linear
+{version_settings[version]}displays:
+  Secondary:
+    - !<View> {{name: Side, colorspace: Camera Linear}}
+  Monitor:
+    - !<View> {{name: Alternate, colorspace: Camera Linear{rule}}}
+    - !<View> {{name: Standard, colorspace: Preview Output}}
+active_displays: [Monitor, Secondary]
+active_views: {active_views}
+colorspaces:
+  - !<ColorSpace> {{name: Camera Linear, bitdepth: 32f, isdata: false}}
+  - !<ColorSpace>
+    name: Tagged Input
+    bitdepth: 32f
+    isdata: false
+    {to_reference}: !<ExponentTransform> {{value: [2, 2, 2, 1]}}
+  - !<ColorSpace>
+    name: Override Input
+    bitdepth: 32f
+    isdata: false
+    {to_reference}: !<MatrixTransform> {{matrix: [0.5625, 0, 0, 0, 0, 0.5625, 0, 0, 0, 0, 0.5625, 0, 0, 0, 0, 1]}}
+  - !<ColorSpace>
+    name: Preview Output
+    bitdepth: 32f
+    isdata: false
+    {from_reference}: {preview_transform}
+'''.encode())
+
+    def test_custom_exr_automatic_colour(self):
+        untagged=self.root/'untagged.exr';tagged=self.root/'tagged.exr';unknown=self.root/'unknown.exr'
+        self.run_json(args.probe_exe,['--write-exr',untagged])
+        self.run_json(args.probe_exe,['--write-exr',tagged,'Tagged Input'])
+        self.run_json(args.probe_exe,['--write-exr',unknown,'Unknown Input'])
+        cases=[(untagged,[], 'Camera Linear','format_assumption','Standard',128),
+               (tagged,[], 'Tagged Input','metadata','Standard',64),
+               (tagged,['--input-space','Override Input'], 'Override Input','explicit','Standard',96),
+               (untagged,['--display','Monitor','--view','Standard'], 'Camera Linear','format_assumption','Standard',128),
+               (untagged,['--display','Monitor','--view','Alternate'], 'Camera Linear','format_assumption','Alternate',64)]
+        for version in (1,2):
+            config=self.exr_config(version)
+            config_options=[] if version==1 else ['--ocio-config',config]
+            for index,(path,options,space,basis,view,expected) in enumerate(cases):
+                with self.subTest(version=version,case=index):
+                    self.target=self.root/f'v{version}-{index}.png'
+                    result=self.convert_config(path,*config_options,*options,ocio=config)
+                    self.assertEqual(result['colour']['input_space'],space)
+                    self.assertEqual(result['colour']['basis'],basis)
+                    self.assertEqual(result['colour']['working_space'],'Camera Linear')
+                    self.assertEqual(result['colour']['config_basis'],'environment' if version==1 else 'explicit')
+                    self.assertEqual(result['colour']['display'],'Monitor')
+                    self.assertEqual(result['colour']['view'],view)
+                    self.assertEqual(result['colour']['output_space'],'')
+                    if basis=='format_assumption':
+                        self.assertEqual(result['colour']['input_requested'],'scene_linear')
+                        self.assertTrue(any('scene_linear role (Camera Linear)' in warning for warning in result['warnings']))
+                    else:self.assertFalse(any('assumed' in warning for warning in result['warnings']))
+                    for pixel in read_png(self.target)[2]:
+                        for code in pixel:self.assertLessEqual(abs(code-expected),1)
+                    chunks=set(png_chunk_types(self.target))
+                    self.assertFalse(chunks & {b'sRGB',b'gAMA',b'cHRM',b'cICP'},chunks)
+            self.assertEqual(read_png(self.root/f'v{version}-0.png'),read_png(self.root/f'v{version}-3.png'))
+            for path,options in [(unknown,[]),(untagged,['--input-space','linear'])]:
+                with self.subTest(version=version,path=path.name):
+                    self.target=self.root/'invalid.png'
+                    result=self.convert_config(path,'--ocio-config',config,*options,exit=4)
+                    self.assertEqual(result['error']['code'],'colour_space_not_found')
+                    self.assertFalse(self.target.exists())
+
+    def test_custom_exr_missing_lut(self):
+        exr=self.root/'untagged.exr'
+        self.run_json(args.probe_exe,['--write-exr',exr])
+        for version in (1,2):
+            config=self.exr_config(version,missing_lut=True)
+            for options in ([],['--display','Monitor','--view','Standard']):
+                with self.subTest(version=version,options=options):
+                    result=self.convert_config(exr,'--ocio-config',config,*options,exit=4)
+                    self.assertEqual(result['colour']['display'],'Monitor')
+                    self.assertEqual(result['colour']['view'],'Standard')
+                    error=result['outputs'][0]['error']
+                    self.assertEqual(error['code'],'colour_failed')
+                    self.assertIn('missing-preview.cube',error['message'])
+                    self.assertFalse(self.target.exists())
+
     def test_custom_config_requires_standard_bridge(self):
         config=self.project_config()
         path=self.fixture('custom.png',png(profile()))
