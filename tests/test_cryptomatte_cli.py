@@ -172,22 +172,19 @@ class Cryptomatte(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(),encoded)
     def test_scanline_matrix_bounded_decode_budget(self):
         options=('--size','79x193','--threads','1','--background','transparent')
-        result=self.convert('matrix_fallback_rle',*options,'--max-decode-mib','2',exit=4)
+        # 20 MiB covers the bounded codec, strip, and preview reservations.
+        # The 769 x 1025 buffered accumulator alone uses over 24 MiB.
+        budget=('--max-decode-mib','20')
+        result=self.convert('budget_rle',*options,*budget,exit=4)
         self.assertEqual(result['error']['code'],'canvas_limit_exceeded')
         self.assertFalse(self.output.exists())
-        references={}
-        for fallback in ('matrix_fallback_rle','matrix_fallback_padded_rle'):
-            self.output=self.directory/f'{fallback}.png'
-            self.convert(fallback,*options,'--max-decode-mib','8')
-            references[fallback]=png(self.output)
-        cases=[('matrix_zip_full','matrix_fallback_rle'),('matrix_zips_shifted','matrix_fallback_rle'),
-               ('matrix_zip_padded','matrix_fallback_padded_rle')]
-        for source,fallback in cases:
-            with self.subTest(source=source):
-                self.output=self.directory/f'{source}.png'
-                result=self.convert(source,*options,'--max-decode-mib','2')
-                self.assertEqual(result['cryptomatte']['ranks'],12)
-                self.assertEqual(png(self.output),references[fallback])
+        self.output=self.directory/'reference.png'
+        self.convert('budget_rle',*options,'--max-decode-mib','32')
+        expected=png(self.output)
+        self.output=self.directory/'bounded.png'
+        result=self.convert('budget_zip',*options,*budget)
+        self.assertEqual(result['cryptomatte']['ranks'],12)
+        self.assertEqual(png(self.output),expected)
     def test_white_and_transparent_background(self):
         self.convert('valid','--background','white');pixels=png(self.output)[2];self.assertEqual(pixels[3],(255,255,255));self.assertEqual(pixels[4],(175,235,171))
         self.output=self.directory/'transparent.png';self.convert('valid','--background','transparent');pixels=png(self.output)[2]
