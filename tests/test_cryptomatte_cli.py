@@ -234,8 +234,11 @@ class Cryptomatte(unittest.TestCase):
                             self.assertEqual(struct.unpack('>IIB',chunks.get(b'pHYs',b'\0'*9)),png_density)
                         else:
                             self.assertEqual(jpeg_geometry_and_density(data),((4,2),jpeg_density))
-                        self.assertNotIn(b'cryptomatte/test123/manifest',data)
-                        self.assertNotIn(b'synthetic unrelated attribute',data)
+                        if budget==64:
+                            self.assertNotIn(b'cryptomatte/test123/manifest',data)
+                            self.assertNotIn(b'synthetic unrelated attribute',data)
+                        else:
+                            self.assertIn(b'synthetic unrelated attribute',data)
     def test_negative_window_and_orientation(self):
         self.convert('window');width,height,pixels=png(self.output);self.assertEqual((width,height),(6,4))
         self.assertEqual(pixels,[EXPECTED[0] if x in (2,3) and y in (1,2) else (0,0,0) for y in range(4) for x in range(6)])

@@ -154,6 +154,18 @@ static Json spec_json(const OIIO::ImageSpec& s, int part) {
         {"display_window",{s.full_x,s.full_y,s.full_width,s.full_height}},
         {"colour_space",s.get_string_attribute("oiio:ColorSpace")}};
 }
+static void copy_preview_resolution(const OIIO::ImageSpec& source,OIIO::ImageSpec& preview) {
+    // Bounded Cryptomatte previews carry only resolution metadata from the
+    // source spec, which can also contain manifests and unrelated attributes.
+    for(const char* name:{"PixelAspectRatio","XResolution","YResolution"})
+        if(source.find_attribute(name))preview.attribute(name,source.get_float_attribute(name));
+    const auto unit=source.get_string_attribute("ResolutionUnit");
+    for(const char* name:{"none","in","inch","cm","m","meter"})
+        if(OIIO::Strutil::iequals(unit,name)) {
+            preview.attribute("ResolutionUnit",name);
+            break;
+        }
+}
 static const char* psd_compression_name(unsigned compression) {
     static constexpr const char* names[]={"raw","rle","zip","zip_prediction"};
     return names[compression];
@@ -1165,7 +1177,7 @@ Json Engine::convert(const Job& job) {
                         const auto [w,h]=c2_sizes[i];
                         try {
                             auto linear=(fast_srgb || crypto_rows)?OIIO::ImageSpec(w,h,components,OIIO::TypeDesc::FLOAT):spec;
-                            if(crypto_rows)detail::copy_crypto_preview_metadata(spec,linear);
+                            if(crypto_rows)copy_preview_resolution(spec,linear);
                             linear.set_format(OIIO::TypeDesc::FLOAT);
                             linear.channelformats.clear();
                             linear.erase_attribute("ICCProfile");linear.attribute("oiio:UnassociatedAlpha",0);
