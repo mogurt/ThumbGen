@@ -1,7 +1,9 @@
 #pragma once
+#include "bounded_read.h"
 #include "data_image.h"
 #include <thumbgen/core.h>
 #include <map>
+#include <optional>
 namespace thumbgen::detail {
 struct CryptoLayer {std::string name;int part;std::vector<int> channels;};
 struct CryptoLayout {
@@ -12,6 +14,19 @@ struct CryptoLayout {
     bool embedded_manifest=false,sidecar_manifest=false;
     Json info() const;
 };
+struct CryptoRowMetrics {
+    DataStats statistics;
+    std::size_t decoded_bytes=0;
+    double decode_ms=0,mapping_ms=0;
+};
+struct CryptoRowProbe {
+    NativeReadPlan read;
+    std::shared_ptr<CryptoRowMetrics> metrics;
+};
+// The reader writes display-relative associated FLOAT RGBA. Always finish
+// before committing output, including when the resize did not use every row.
+std::optional<CryptoRowProbe> probe_crypto_rows(const std::string& path,const CryptoLayout& layout,
+    InvalidData invalid,int threads);
 // Lightweight semantic classification; malformed optional crypto metadata must
 // not block an unrelated Beauty conversion.
 std::vector<std::string> crypto_names(const OIIO::ImageSpec& spec);
