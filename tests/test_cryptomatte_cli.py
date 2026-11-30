@@ -22,20 +22,17 @@ key='PATH' if os.name=='nt' else 'LD_LIBRARY_PATH';env[key]=str(args.runtime_dir
 validator=Draft202012Validator(json.loads((args.schema_dir/'protocol-v1.schema.json').read_text(encoding='utf-8')))
 jobs_validator=Draft202012Validator(json.loads((args.schema_dir/'jobs-v1.schema.json').read_text(encoding='utf-8')))
 
-def png_chunks(data):
-    assert data[:8]==b'\x89PNG\r\n\x1a\n';position=8
+def png(path,with_density=False):
+    data=Path(path).read_bytes();assert data[:8]==b'\x89PNG\r\n\x1a\n';position=8
+    compressed=bytearray();header=density=None
     while position+12<=len(data):
         count=struct.unpack_from('>I',data,position)[0];tag=data[position+4:position+8];payload=data[position+8:position+8+count]
         assert len(payload)==count and zlib.crc32(tag+payload)==struct.unpack_from('>I',data,position+8+count)[0]
-        yield tag,payload
-        position+=count+12
-        if tag==b'IEND':break
-
-def png(path):
-    compressed=bytearray();header=None
-    for tag,payload in png_chunks(Path(path).read_bytes()):
         if tag==b'IHDR':header=struct.unpack('>IIBBBBB',payload)
         if tag==b'IDAT':compressed.extend(payload)
+        if tag==b'pHYs':density=struct.unpack('>IIB',payload)
+        position+=count+12
+        if tag==b'IEND':break
     width,height,depth,kind,compression,filtering,interlace=header
     assert depth==8 and kind in (2,6) and (compression,filtering,interlace)==(0,0,0)
     channels=3 if kind==2 else 4;stride=width*channels;raw=zlib.decompress(compressed);assert len(raw)==height*(stride+1)
@@ -52,7 +49,7 @@ def png(path):
             else:prediction=0
             row[x]=(row[x]+prediction)&255
         pixels.extend(tuple(row[x:x+channels]) for x in range(0,stride,channels));previous=row
-    return width,height,pixels
+    return (width,height,pixels,density) if with_density else (width,height,pixels)
 
 def jpeg_geometry_and_density(data):
     assert data[:2]==b'\xff\xd8'
@@ -229,9 +226,9 @@ class Cryptomatte(unittest.TestCase):
                         self.assertTrue(result['cryptomatte']['manifest']['embedded_attribute'])
                         data=self.output.read_bytes()
                         if fmt=='png':
-                            chunks=dict(png_chunks(data))
-                            self.assertEqual(struct.unpack_from('>II',chunks[b'IHDR']),(4,2))
-                            self.assertEqual(struct.unpack('>IIB',chunks.get(b'pHYs',b'\0'*9)),png_density)
+                            width,height,_,density=png(self.output,with_density=True)
+                            self.assertEqual((width,height),(4,2))
+                            self.assertEqual(density,png_density)
                         else:
                             self.assertEqual(jpeg_geometry_and_density(data),((4,2),jpeg_density))
                         if budget==64:
