@@ -22,6 +22,12 @@ struct ExrRowProbe {
 std::optional<ExrRowProbe> probe_exr_rows(const std::string& path,const OIIO::ImageSpec& spec,
     int part,const std::vector<int>& channels);
 
+// Single-part ZIP/ZIPS native data-window rows, in the supplied lane order.
+// Each lane occupies a 4-byte slot. HALF occupies the first two bytes.
+inline constexpr unsigned exr_rank_slot_bytes=4;
+std::optional<NativeReadPlan> probe_exr_rank_rows(const std::string& path,const OIIO::ImageSpec& spec,
+    const std::vector<int>& channels);
+
 void exr_rows_to_linear(const ExrRowProbe& probe,const OIIO::ColorProcessorHandle& processor,
     const void* source,float* destination,std::size_t pixels);
 void linearize_rows(const OIIO::ColorProcessorHandle& processor,float* pixels,
