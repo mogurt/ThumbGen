@@ -13,6 +13,9 @@ from jsonschema import Draft202012Validator
 
 parser=argparse.ArgumentParser()
 for name in ('exe','fixture-exe','runtime-dir','schema-dir'):parser.add_argument('--'+name,type=Path,required=True)
+parser.add_argument('--stress',action='store_true',help='run the opt-in isolated 12K/16K comparison')
+parser.add_argument('--reference-exe',type=Path,help='released ThumbGen 0.1.6 executable for --stress')
+parser.add_argument('--task-timeout-seconds',type=int,default=300,help='per-job timeout for --stress')
 args,remaining=parser.parse_known_args()
 env=dict(os.environ,OCIO='deliberately-invalid-parent.ocio')
 key='PATH' if os.name=='nt' else 'LD_LIBRARY_PATH';env[key]=str(args.runtime_dir.resolve())+os.pathsep+env.get(key,'')
@@ -47,6 +50,9 @@ def png(path):
     return width,height,pixels
 
 EXPECTED=[(194,72,209),(178,148,123),(194,72,209),(0,0,0),(47,107,44),(83,163,162),(200,47,238),(172,173,94)]
+MATRIX_WIDTH,MATRIX_HEIGHT=137,513
+MATRIX_LAYERS=[f'Object{layer:02d}' for layer in range(6)]
+MATRIX_RGBA=[(*EXPECTED[0],191),(*EXPECTED[7],128),(0,0,0,0),(*EXPECTED[0],32)]
 
 class Cryptomatte(unittest.TestCase):
     @classmethod
@@ -125,6 +131,63 @@ class Cryptomatte(unittest.TestCase):
     def test_streamed_layer_decode_limit(self):
         result=self.convert('many','--max-decode-mib','1');self.assertEqual(result['cryptomatte']['ranks'],20)
         self.assertEqual(result['decoded_mib'],0.25);self.assertEqual(set(png(self.output)[2]),{EXPECTED[0]})
+    def test_scanline_matrix_geometry_and_all_ranks(self):
+        for source,padded in [('matrix_zip_full',False),('matrix_zips_shifted',False),('matrix_zip_padded',True)]:
+            with self.subTest(source=source):
+                self.output=self.directory/f'{source}.png'
+                result=self.convert(source,'--size','1024','--threads','1','--background','transparent')
+                self.assertEqual(result['cryptomatte']['layers'],MATRIX_LAYERS)
+                self.assertEqual(result['cryptomatte']['ranks'],12)
+                self.assertEqual(result['visualization']['invalid_pixels'],0)
+                width,height=MATRIX_WIDTH+(9 if padded else 0),MATRIX_HEIGHT+(6 if padded else 0)
+                left,top=(3,2) if padded else (0,0)
+                expected=[MATRIX_RGBA[(x-left+y-top)%4] if left<=x<left+MATRIX_WIDTH and top<=y<top+MATRIX_HEIGHT
+                          else (0,0,0,0) for y in range(height) for x in range(width)]
+                self.assertEqual(png(self.output),(width,height,expected))
+    def test_scanline_matrix_invalid_late_ranks(self):
+        result=self.convert('matrix_zips_invalid','--threads','1','--invalid-values','error',exit=4)
+        self.assertEqual(result['error']['code'],'data_invalid_value')
+        self.assertEqual(result['error']['stage'],'visualization')
+        self.assertEqual(result['visualization']['invalid_pixels'],2)
+        self.assertFalse(self.output.exists())
+        result=self.convert('matrix_zips_invalid','--size','1024','--threads','1','--background','transparent')
+        self.assertEqual(result['visualization']['invalid_pixels'],2)
+        width,height,pixels=png(self.output)
+        self.assertEqual((width,height),(MATRIX_WIDTH+9,MATRIX_HEIGHT+6))
+        bad=[(i%width,i//width) for i,pixel in enumerate(pixels) if pixel==(255,0,255,255)]
+        self.assertEqual(bad,[(3+3,64+2),(3+MATRIX_WIDTH-1,2+MATRIX_HEIGHT-1)])
+    def test_scanline_matrix_auto_jpeg_matches_fallback(self):
+        options=('--size','121x137','--threads','1','--preset','quality','--max-decode-mib','8','--background','white')
+        self.output=self.directory/'auto.jpg'
+        result=self.invoke('convert',self.inputs['matrix_zip_full'],'--visualize','auto','--output',self.output,*options)[0]
+        self.assertEqual(result['selection']['basis'],'automatic')
+        self.assertEqual(result['selection']['chosen']['group'],'Object')
+        self.assertEqual(result['cryptomatte']['layers'],MATRIX_LAYERS)
+        encoded=self.output.read_bytes()
+        self.assertTrue(encoded.startswith(b'\xff\xd8') and encoded.endswith(b'\xff\xd9'))
+        self.output=self.directory/'fallback.jpg'
+        fallback=self.convert('matrix_fallback_rle',*options)
+        self.assertEqual(fallback['cryptomatte']['ranks'],12)
+        self.assertEqual((fallback['outputs'][0]['width'],fallback['outputs'][0]['height']),(37,137))
+        self.assertEqual(self.output.read_bytes(),encoded)
+    def test_scanline_matrix_bounded_decode_budget(self):
+        options=('--size','79x193','--threads','1','--background','transparent')
+        result=self.convert('matrix_fallback_rle',*options,'--max-decode-mib','2',exit=4)
+        self.assertEqual(result['error']['code'],'canvas_limit_exceeded')
+        self.assertFalse(self.output.exists())
+        references={}
+        for fallback in ('matrix_fallback_rle','matrix_fallback_padded_rle'):
+            self.output=self.directory/f'{fallback}.png'
+            self.convert(fallback,*options,'--max-decode-mib','8')
+            references[fallback]=png(self.output)
+        cases=[('matrix_zip_full','matrix_fallback_rle'),('matrix_zips_shifted','matrix_fallback_rle'),
+               ('matrix_zip_padded','matrix_fallback_padded_rle')]
+        for source,fallback in cases:
+            with self.subTest(source=source):
+                self.output=self.directory/f'{source}.png'
+                result=self.convert(source,*options,'--max-decode-mib','2')
+                self.assertEqual(result['cryptomatte']['ranks'],12)
+                self.assertEqual(png(self.output),references[fallback])
     def test_white_and_transparent_background(self):
         self.convert('valid','--background','white');pixels=png(self.output)[2];self.assertEqual(pixels[3],(255,255,255));self.assertEqual(pixels[4],(175,235,171))
         self.output=self.directory/'transparent.png';self.convert('valid','--background','transparent');pixels=png(self.output)[2]
@@ -227,4 +290,67 @@ class Cryptomatte(unittest.TestCase):
         result=self.invoke('convert',self.inputs['valid'],'--visualize','cryptomatte','--output',self.output,exit=2)[0];self.assertEqual(result['error']['code'],'invalid_request')
         result=self.invoke('convert',self.inputs['valid'],'--visualize','cryptomatte','--channels','Object00','--output',self.output,exit=4)[0];self.assertEqual(result['error']['code'],'cryptomatte_metadata_invalid')
 
-if __name__=='__main__':unittest.main(argv=[__file__,*remaining])
+def stress_process(command,timeout):
+    process=subprocess.run(list(map(str,command)),env=env,capture_output=True,text=True,encoding='utf-8',timeout=timeout)
+    if process.returncode:
+        raise AssertionError(f'{command[0]} exited {process.returncode}\n{process.stdout}{process.stderr}')
+    return process.stdout
+
+
+def stress_batch(exe,root,inputs,label,memory_mib,decode_mib):
+    sizes=[((960,960),(960,480)),((426,260),(426,213))]
+    jobs=[dict(id=name,input=path,outputs=[
+        dict(path=str(root/f'{label}-{name}-{size[0]}.jpg'),size=list(size),format='jpeg')
+        for size,_ in sizes]) for name,path in inputs.items()]
+    request=dict(schema_version=1,execution=dict(workers=1,thread_budget=1,memory_budget_mib=memory_mib,
+                 task_timeout_ms=args.task_timeout_seconds*1000),defaults=dict(threads=1,max_decode_mib=decode_mib,
+                 background='black',invalid_values='error',visualization='cryptomatte',channels='Object'),jobs=jobs)
+    jobs_validator.validate(request)
+    manifest=root/f'{label}.json'
+    manifest.write_text(json.dumps(request),encoding='utf-8')
+    stdout=stress_process([exe,'batch','--manifest',manifest,'--json'],len(jobs)*args.task_timeout_seconds+60)
+    rows=[json.loads(line) for line in stdout.splitlines() if line]
+    for row in rows:validator.validate(row)
+    assert len(rows)==len(jobs)+1 and rows[-1]['type']=='summary',rows
+    previews={}
+    for job,row in zip(jobs,rows):
+        assert (row['type'],row['id'],row['status'])==('result',job['id'],'success'),row
+        assert row['cryptomatte']['ranks']==12 and row['cryptomatte']['layers']==MATRIX_LAYERS,row
+        assert row['visualization']['invalid_pixels']==0,row
+        execution=row['execution']
+        assert execution['worker_id'] and execution['memory_budget_mib']==memory_mib,execution
+        assert 0<execution['admission_mib']<=memory_mib-execution['fixed_reserve_mib'],execution
+        assert len(row['outputs'])==len(sizes),row
+        for requested,output,(_,expected_size) in zip(job['outputs'],row['outputs'],sizes):
+            assert (output['path'],output['status'])==(requested['path'],'success'),output
+            assert (output['width'],output['height'])==expected_size,output
+            image=Path(output['path']).read_bytes()
+            assert image.startswith(b'\xff\xd8') and image.endswith(b'\xff\xd9'),output
+            previews[job['id'],expected_size]=hashlib.sha256(image).hexdigest()
+        print(json.dumps(dict(run=label,id=job['id'],max_decode_mib=decode_mib,memory_budget_mib=memory_mib,
+                              admission_mib=execution['admission_mib'],wall_ms=execution['wall_ms'])),flush=True)
+    return previews
+
+
+def run_stress():
+    reference=json.loads(stress_process([args.reference_exe,'--version','--json'],60))
+    assert reference['version']=='0.1.6',reference
+    with tempfile.TemporaryDirectory(prefix='thumbgen-crypto-stress-') as temp:
+        root=Path(temp)
+        inputs=json.loads(stress_process([args.fixture_exe,'--stress-fixtures',root/'fixtures'],
+                                         2*args.task_timeout_seconds))
+        assert set(inputs)=={'12000-zip','16000-zips'},inputs
+        expected=stress_batch(args.reference_exe,root,inputs,'reference',16384,16384)
+        bounded=stress_batch(args.exe,root,inputs,'bounded',2048,512)
+        for preview,sha256 in expected.items():
+            assert bounded[preview]==sha256,(preview,sha256,bounded[preview])
+        print(f'Matched {len(expected)} JPEGs byte-for-byte with ThumbGen 0.1.6',flush=True)
+
+
+if __name__=='__main__':
+    if args.stress:
+        if args.reference_exe is None:parser.error('--stress requires --reference-exe')
+        if not 1<=args.task_timeout_seconds<=86400:parser.error('--task-timeout-seconds must be in 1..86400')
+        run_stress()
+    else:
+        unittest.main(argv=[__file__,*remaining])
