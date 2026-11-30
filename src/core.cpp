@@ -963,6 +963,7 @@ Json Engine::convert(const Job& job) {
         TG_EXR_TICK(config_setup_tick);
         OIIO::ColorConfig* config=nullptr;
         std::string working_space,input_space,output_space;
+        std::string display=job.options.display,view=job.options.view;
         if(!data && !opacity) {
             stage="colour";
             if(embedded_icc && job.options.input_space=="auto" && !use_icc)
@@ -991,6 +992,7 @@ Json Engine::convert(const Job& job) {
             working_space=space("scene_linear");
             if(!config->isColorSpaceLinear(working_space))
                 throw Failure("colour_working_space_invalid","scene_linear role must use a linear colour space");
+            const bool custom_exr=input_format=="openexr" && config_name!="ocio://default";
             std::string from=job.options.input_space,basis="explicit";
             if(use_icc) {
                 if(config_entry.icc_bridge.empty())config_entry.icc_bridge=resolve_icc_bridge(*config,config_name);
@@ -1001,25 +1003,39 @@ Json Engine::convert(const Job& job) {
                     auto ext=fs::u8path(job.input).extension().u8string();
                     std::transform(ext.begin(),ext.end(),ext.begin(),[](unsigned char c){return char(std::tolower(c));});
                     from=input_format=="openexr"||input_format=="hdr"||ext==".exr"||ext==".hdr"?"linear":"sRGB";basis="format_assumption";
-                    r["warnings"].push_back("input colour space assumed from format; override with input_space");
+                    if(custom_exr && config->getColorSpaceIndex(from)<0) {
+                        from="scene_linear";
+                        r["warnings"].push_back("untagged EXR input assumed to use the scene_linear role ("+working_space+
+                            ") because linear is unavailable; override with input_space");
+                    } else r["warnings"].push_back("input colour space assumed from format; override with input_space");
                 }
             }
             input_space=space(from);
             if(deep && (!config->isColorSpaceLinear(input_space) || spec.get_int_attribute("oiio:UnassociatedAlpha",0)))
                 throw Failure("deep_colour_unsupported","Deep flattening requires associated samples in a verified linear input space");
-            if(job.options.display.empty())
-                output_space=use_icc && config->getColorSpaceIndex("sRGB")<0?input_space:space("sRGB");
-            else {
+            if(display.empty()) {
+                if(custom_exr && config->getColorSpaceIndex("sRGB")<0) {
+                    const auto* default_display=config->getDefaultDisplayName();
+                    if(!default_display || !*default_display)
+                        throw Failure("colour_display_not_found","OCIO config has no default display");
+                    display=default_display;
+                    // The display processor receives working-space pixels after resize.
+                    const auto* default_view=config->getDefaultViewName(display,working_space);
+                    if(!default_view || !*default_view)
+                        throw Failure("colour_view_not_found","OCIO config has no default view for display: "+display);
+                    view=default_view;
+                } else output_space=use_icc && config->getColorSpaceIndex("sRGB")<0?input_space:space("sRGB");
+            } else {
                 const auto displays=config->getDisplayNames();
-                if(std::find(displays.begin(),displays.end(),job.options.display)==displays.end())
-                    throw Failure("colour_display_not_found","display not found: "+job.options.display);
-                const auto views=config->getViewNames(job.options.display);
-                if(std::find(views.begin(),views.end(),job.options.view)==views.end())
-                    throw Failure("colour_view_not_found","view not found: "+job.options.view);
+                if(std::find(displays.begin(),displays.end(),display)==displays.end())
+                    throw Failure("colour_display_not_found","display not found: "+display);
+                const auto views=config->getViewNames(display);
+                if(std::find(views.begin(),views.end(),view)==views.end())
+                    throw Failure("colour_view_not_found","view not found: "+view);
             }
             r["colour"]={{"input_space",input_space},{"input_requested",from},{"basis",basis},
                 {"working_space",working_space},{"output_space",output_space},{"ocio_config",config->configname()},
-                {"config_basis",config_basis},{"display",job.options.display},{"view",job.options.view}};
+                {"config_basis",config_basis},{"display",display},{"view",view}};
             // The standard scene-sRGB bridge has linear Rec.709 primaries.
             // Custom configs, cropped windows and non-colour inputs keep
             // the reference path. Selection is already settled above.
@@ -1542,10 +1558,10 @@ Json Engine::convert(const Job& job) {
                 }
                 TG_EXR_TICK(output_colour_tick);
                 if(!data && !opacity) {
-                    if(job.options.display.empty())
+                    if(display.empty())
                         check(iba::colorconvert(preview,preview,working_space,output_space,true,"","",config),preview,"colour_failed");
                     else
-                        check(iba::ociodisplay(preview,preview,job.options.display,job.options.view,working_space,"",true,false,"","",config),preview,"colour_failed");
+                        check(iba::ociodisplay(preview,preview,display,view,working_space,"",true,false,"","",config),preview,"colour_failed");
                 }
                 TG_EXR_TOCK(output_colour_tick,"exr_ocio_output_apply_sum_ms");
                 if(transparent && preview.nchannels()==4) {
@@ -1576,7 +1592,7 @@ Json Engine::convert(const Job& job) {
                 if(out.format=="jpeg" || out.format=="webp")
                     preview.specmod().attribute("compression",out.format+":"+std::to_string(out.quality));
                 preview.specmod().attribute("CompressionQuality",out.quality);
-                preview.specmod().attribute("oiio:ColorSpace",opacity || job.options.display.empty()?"sRGB":"display-referred");
+                preview.specmod().attribute("oiio:ColorSpace",opacity || display.empty()?"sRGB":"display-referred");
                 TG_EXR_TICK(reserve_tick);
                 fs::path temporary;
                 if(impl_->control.reserve) {

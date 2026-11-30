@@ -12,7 +12,9 @@ thumbgen convert frame.exr --output preview.jpg --ocio-config config.ocio --inpu
 
 将 `DISPLAY` 和 `VIEW` 换成项目配置中的实际名称，两者要一起设置。配置优先使用 `--ocio-config`，其次是环境变量 `OCIO`，最后是内置配置。使用 `--ocio-config ocio://default` 可以明确选择内置配置。
 
-输入空间先采用 `--input-space`，否则读取文件元数据。信息缺失时，EXR/HDR 假定为线性，其他图片假定为 sRGB，并给出警告。EXR 不一定是 ACEScg，已知项目空间时请显式指定。
+输入空间先采用 `--input-space`，否则读取文件元数据。信息缺失时，EXR/HDR 使用 `linear`，其他图片使用 `sRGB`，并给出警告。对于没有颜色空间标签的 EXR（包括显式设置 `--deep-mode flatten` 的颜色预览），如果自定义 OCIO 配置无法解析 `linear`，则使用已验证的 `scene_linear` 角色，警告中会指出假定的空间。已知输入空间时请显式指定。
+
+EXR 颜色预览优先使用显式指定的显示器和视图，其次使用配置中可解析的 `sRGB` 输出空间。自定义配置没有 `sRGB` 映射且未显式指定显示器或视图时，ThumbGen 使用配置当前启用的默认显示器，以及适用于缩放后工作空间的默认视图。这也适用于显式指定输入空间的 EXR。结果中的 `colour.display` 和 `colour.view` 记录实际使用的名称。如果所选视图所需的 LUT 缺失，转换失败，错误信息会指出相关 LUT。
 
 ## 嵌入 ICC
 
