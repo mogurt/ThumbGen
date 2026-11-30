@@ -111,7 +111,7 @@ std::string effective_visualization(const Json& value,const Job& job) {
     if(job.options.visualization=="auto")return value.contains("cryptomatte")?"cryptomatte":"colour";
     return job.options.visualization;
 }
-Json automatic_preview_mapping(const Json& record) {
+Json data_preview_mapping(const Json& record) {
     if(!record.contains("cryptomatte") && !record.contains("deep"))return nullptr;
     return {{"cryptomatte",record.value("cryptomatte",Json{})},
         {"deep",record.contains("deep")?record.at("deep").at("mapping"):Json{}},
@@ -345,7 +345,8 @@ bool run_isolated(const std::vector<Job>& jobs,const std::string& executable,con
     if(memory>fixed_reserve*1048576)budget=std::make_unique<BudgetQueue>(BudgetLimits{workers,thread_budget,memory,fixed_reserve*1048576});
     struct Task {
         Job job;size_t index;Clock::time_point started=Clock::now(),deadline,queued_at;
-        Json base,result,planned_automatic_preview;std::optional<double> estimate_mib,admission_mib;std::string worker_id;
+        Json base,result,planned_preview;std::optional<double> estimate_mib,admission_mib;std::string worker_id;
+        std::vector<std::pair<int,int>> bounded_crypto_sizes;
         std::vector<std::optional<Json>> ledger;
         struct Owned {std::string id;std::unique_ptr<TemporaryOutput> file;};
         std::map<size_t,Owned> owned;std::set<size_t> reserved;std::optional<SourceStamp> source;
@@ -381,9 +382,11 @@ bool run_isolated(const std::vector<Job>& jobs,const std::string& executable,con
             auto& ledger=task.ledger;auto& owned=task.owned;auto& reserved=task.reserved;auto& source=task.source;
             auto& planned=task.planned;auto& ran=task.ran;auto& admitted=task.admitted;auto& sent=task.sent;auto& queued=task.queued;
             auto& deadline=task.deadline;auto& estimate_mib=task.estimate_mib;auto& worker_id=task.worker_id;auto started=task.started;
-            auto check_automatic_preview=[&](const Json& record) {
-                if(planned && job.options.visualization=="auto")
-                    check(automatic_preview_mapping(record)==task.planned_automatic_preview,"worker automatic preview changed after admission");
+            auto check_preview_mapping=[&](const Json& record) {
+                const bool automatic=job.options.visualization=="auto";
+                if(planned && (automatic || !task.bounded_crypto_sizes.empty()))
+                    check(data_preview_mapping(record)==task.planned_preview,automatic?
+                        "worker automatic preview changed after admission":"worker Cryptomatte preview changed after admission");
             };
             auto accept_pin=[&](const Json& pin) {
                 if(job.sequence_id.empty()){check(pin.is_null(),"unexpected sequence pin");return;}
@@ -428,7 +431,7 @@ bool run_isolated(const std::vector<Job>& jobs,const std::string& executable,con
                 check(message.task_id==job.id,"worker task id mismatch");const auto& payload=message.payload;
                 if(message.type=="planned") {
                     check(!planned,"duplicate worker plan");fields(payload,{"base","source_stamp","footprint","sequence_pin"});base_check(payload["base"],job);base=payload["base"];planned=true;accept_pin(payload["sequence_pin"]);
-                    if(job.options.visualization=="auto")task.planned_automatic_preview=automatic_preview_mapping(base);
+                    if(job.options.visualization=="auto")task.planned_preview=data_preview_mapping(base);
                     Json reply=Json::object();
                     try {
                         try {source=source_stamp(fs::u8path(job.input));}
@@ -468,7 +471,8 @@ bool run_isolated(const std::vector<Job>& jobs,const std::string& executable,con
                         const bool bounded_gray=!bounded.is_null() && base.at("selection").at("chosen").at("kind")=="grey";
                         if(!bounded.is_null()){
                             fields(bounded,{"pixel_bytes","retained_bytes","transpose"});
-                            check(mode=="colour" && job.options.preset=="balanced" && job.outputs.size()>=1 && job.outputs.size()<=2 &&
+                            const bool bounded_crypto=mode=="cryptomatte";
+                            check((mode=="colour" || bounded_crypto) && job.options.preset=="balanced" && job.outputs.size()>=1 && job.outputs.size()<=2 &&
                                 !shape.c2_stream && !shape.native_categorical && !shape.deep_buffer_bytes && !shape.source_buffer_bytes &&
                                 shape.data_width && shape.data_height && shape.data_width<=65536 && shape.data_height<=65536 &&
                                 bounded["transpose"].is_boolean(),"invalid bounded reader footprint");
@@ -491,6 +495,24 @@ bool run_isolated(const std::vector<Job>& jobs,const std::string& executable,con
                                 "invalid bounded sampler footprint");
                             const auto bytes=number(bounded["pixel_bytes"],32);
                             check(bytes>0,"invalid bounded native pixel size");
+                            if(bounded_crypto) {
+                                const auto& chosen=base.at("selection").at("chosen");
+                                check(base.contains("cryptomatte") && chosen["kind"]=="data" &&
+                                    chosen["group"]==base["cryptomatte"]["name"] && chosen["channels"]==base.at("selected_channels") &&
+                                    chosen["part"]==source_info.at("part") && source_info.at("deep")==false &&
+                                    !srgb8 && !integer_linear && !shape.cms_buffer_bytes &&
+                                    shape.selected_channels==4 && shape.source_sample_bytes==sizeof(float) && bytes==4*sizeof(float),
+                                    "invalid bounded Cryptomatte footprint");
+                                int largest_w=0,largest_h=0;
+                                for(auto [w,h]:sizes) {
+                                    if(transpose)std::swap(w,h);
+                                    if(std::uint64_t(w)*h>std::uint64_t(largest_w)*largest_h){largest_w=w;largest_h=h;}
+                                    task.bounded_crypto_sizes.emplace_back(w,h);
+                                }
+                                check(shape.output_width==std::uint64_t(largest_w) && shape.output_height==std::uint64_t(largest_h),
+                                    "invalid bounded Cryptomatte preview sizes");
+                                task.planned_preview=data_preview_mapping(base);
+                            }
                             if(bounded_gray) {
                                 const auto& sample_type=source_info.at("sample_type");
                                 check(((shape.source_sample_bytes==1 && sample_type=="uint8") ||
@@ -500,7 +522,7 @@ bool run_isolated(const std::vector<Job>& jobs,const std::string& executable,con
                                     "invalid bounded grayscale footprint");
                             }
                             shape.bounded=bounded_read_memory(row_width,row_height,unsigned(shape.selected_channels),unsigned(bytes),
-                                number(bounded["retained_bytes"],decode_budget),shape.source_codec_bytes,shape.cms_buffer_bytes,workspace,sizes);
+                                number(bounded["retained_bytes"],decode_budget),shape.source_codec_bytes,shape.cms_buffer_bytes,workspace,sizes,bounded_crypto);
                             check(bounded_total(shape.bounded)<=decode_budget,"bounded decode footprint exceeds limit");
                         }
                         check(base.contains("deep")?(shape.deep_buffer_bytes==job.options.max_decode_mib*1024ULL*1024ULL && shape.selected_channels==4 && !categorical && !shape.source_buffer_bytes):shape.deep_buffer_bytes==0,"worker Deep budget mismatch");
@@ -535,13 +557,17 @@ bool run_isolated(const std::vector<Job>& jobs,const std::string& executable,con
                     const auto& encoded=payload["encoded"];fields(encoded,{"base","output"});
                     const auto& encoded_base=encoded["base"];
                     base_check(encoded_base,job);
-                    check_automatic_preview(encoded_base);
+                    check_preview_mapping(encoded_base);
                     const bool stream_result=encoded_base.contains("colour") && encoded_base["colour"].value("processing",std::string{})=="integer-linear-stream-v1";
                     check(stream_result==task.c2_stream,"worker C2 processing changed after admission");
                     Json output=encoded["output"];check(output.value("path",std::string{})==job.outputs[index].path && output.value("status",std::string{})=="success" &&
                         output.value("format",std::string{})==job.outputs[index].format && output.value("existing_policy",std::string{})==job.outputs[index].existing,"encoded output identity mismatch");
                     output_check(output,job.outputs[index]);
                     check(number(output["width"],job.outputs[index].width)>0 && number(output["height"],job.outputs[index].height)>0,"encoded output dimensions mismatch");
+                    if(!task.bounded_crypto_sizes.empty()) {
+                        const auto [w,h]=task.bounded_crypto_sizes[index];
+                        check(output["width"]==w && output["height"]==h,"encoded Cryptomatte preview size changed after admission");
+                    }
                     base=encoded_base;
                     Json reply{{"output_index",index}};
                     try {
@@ -556,7 +582,7 @@ bool run_isolated(const std::vector<Job>& jobs,const std::string& executable,con
                     check(!queued,"worker returned a result while awaiting admission");
                     fields(payload,{"record","pin"});result=payload["record"];
                     base_check(result,job);
-                    check_automatic_preview(result);
+                    check_preview_mapping(result);
                     accept_pin(payload["pin"]);
                     if(result.contains("colour") && result["colour"].contains("processing"))
                         check((result["colour"]["processing"]=="integer-linear-stream-v1")==task.c2_stream,"worker result processing changed after admission");

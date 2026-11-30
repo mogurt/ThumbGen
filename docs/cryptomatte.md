@@ -20,3 +20,11 @@ thumbgen convert crypto.exr --output crypto.png --visualize cryptomatte --channe
 使用稳定的 ID 配色，连续帧不会按图像内容重新随机配色。无效值可用 `--invalid-values black|magenta|error` 处理，默认品红色。
 
 本功能不读取外部 manifest 来按名字选择对象，也不处理 Deep Cryptomatte。需要保留颜色和透明边缘时建议输出 PNG。
+
+## 有界内存预览
+
+```sh
+thumbgen convert crypto.exr --output-dir previews --format jpeg --size 960x960 --size 425x260 --preset balanced --visualize cryptomatte --channels CryptoObject --max-decode-mib 512 --memory-budget-mib 2048
+```
+
+使用 `balanced` 时，符合条件的平面 EXR 只需读取一次所选家族，即可生成最多两种预览尺寸。单任务解码预算涵盖解码器、行缓冲区、缩放缓冲区及输出。其他布局和预设仍使用带预算检查的整图路径。详见[大图预览](large-previews.md)。
