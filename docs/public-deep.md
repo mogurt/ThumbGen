@@ -29,6 +29,10 @@ thumbgen convert coverage.exr --output preview.jpg --visualize auto
 
 支持 Deep scanline / tiled 的 level 0，颜色、Alpha 和深度通道为 HALF / FLOAT。NONE、RLE、ZIPS 压缩可用；其他压缩的可用性请查询 `capabilities --json`。缺少必要通道、不支持的布局和超出样本限制会报告错误。
 
+显式展平 RGB 时，如果样本的深度值有限且三个关联 RGB 分量都恰好为零，合成前会将处于 `[-2⁻¹⁶, 0)` 区间内的已选 Alpha 分量归零。此规则适用于共用 Alpha 或独立通道 Alpha。自动不透明度预览和亮度预览仍严格校验 Alpha，其他非法样本值仍会报错。
+
+预览成功且发生归零时，JSON 结果的 `warnings` 会包含一条 `TG_DEEP_ALPHA_NORMALIZED samples=<count> min_original_alpha=<value>`。计数为所选 part 内受影响的样本数，最小值为被归零的 Alpha 中最小的原始值。源 EXR 保持原样。
+
 默认每像素最多 4096 个样本，可用 `--deep-samples-per-pixel` 调整。`--max-decode-mib` 默认 512，控制解码缓冲区；很大的 Deep 文件可能需要提高限额，同时为整幅画布和输出留出内存。
 
 ## 背景与透明度
