@@ -128,8 +128,11 @@ static void matrix_fixtures(const fs::path& root,Json& files) {
     spec.full_x=spec.x-3;spec.full_y=spec.y-2;
     spec.full_width=spec.width+9;spec.full_height=spec.height+6;
     save("matrix_zip_padded","zip",true);
-    save("matrix_fallback_padded_rle","rle",true);
     save("matrix_zips_invalid","zips",true,true);
+
+    spec=OIIO::ImageSpec(769,1025,matrix_ranks*2,OIIO::TypeDesc::FLOAT);
+    save("budget_zip","zip",true);
+    save("budget_rle","rle",true);
 }
 
 static Json stress_fixtures(const fs::path& root) {
