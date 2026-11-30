@@ -34,7 +34,6 @@ bool is_object_crypto_family(const std::string& name);
 bool crypto_group(const std::vector<std::string>& names,const std::string& group);
 CryptoLayout crypto_layout(std::vector<OIIO::ImageSpec> specs,const std::string& family,int selected_part=-1);
 std::size_t crypto_source_pixel_bytes(const CryptoLayout& layout);
-void copy_crypto_preview_metadata(const OIIO::ImageSpec& source,OIIO::ImageSpec& preview);
 // Read one rank layer at a time. IDs remain opaque FLOAT bits; only coverage
 // is interpreted numerically. No manifest or external sidecar is needed/read.
 DataImage read_crypto_image(OIIO::ImageInput& input,const CryptoLayout& layout,InvalidData invalid,std::size_t limit,int threads);
