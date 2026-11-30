@@ -27,4 +27,4 @@ External manifests are not used to select named objects. Deep Cryptomatte is not
 thumbgen convert crypto.exr --output-dir previews --format jpeg --size 960x960 --size 425x260 --preset balanced --visualize cryptomatte --channels CryptoObject --max-decode-mib 512 --memory-budget-mib 2048
 ```
 
-With the balanced preset, eligible flat EXRs feed up to two preview sizes from a single pass over the selected family. The decode budget covers the decoder, row and resize buffers, and the outputs. Other layouts and presets use the existing budget-checked full-image path. See [large image previews](large-previews.md).
+With the balanced preset, eligible single-part scanline EXRs with ZIP or ZIPS compression feed up to two preview sizes from a single pass over the selected family. The decode budget covers the decoder, row and resize buffers, and the outputs. Other layouts and presets use the existing budget-checked full-image path. The two paths use triangle filtering for the balanced preset and can round resized pixels differently. See [large image previews](large-previews.md).
