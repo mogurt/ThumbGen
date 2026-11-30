@@ -133,6 +133,15 @@ static void matrix_fixtures(const fs::path& root,Json& files) {
     spec=OIIO::ImageSpec(769,1025,matrix_ranks*2,OIIO::TypeDesc::FLOAT);
     save("budget_zip","zip",true);
     save("budget_rle","rle",true);
+
+    spec=OIIO::ImageSpec(8,3,matrix_ranks*2,OIIO::TypeDesc::FLOAT);
+    spec.attribute("PixelAspectRatio",2.0f);
+    spec.attribute("cryptomatte/test123/manifest","synthetic family manifest");
+    spec.attribute("ImageDescription","synthetic unrelated attribute "+std::string(4096,'x'));
+    save("aspect","zips",true);
+    spec.attribute("XResolution",72.0f);
+    spec.attribute("ResolutionUnit","in");
+    save("aspect_density","zips",true);
 }
 
 static Json stress_fixtures(const fs::path& root) {

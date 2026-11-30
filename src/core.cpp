@@ -1165,6 +1165,7 @@ Json Engine::convert(const Job& job) {
                         const auto [w,h]=c2_sizes[i];
                         try {
                             auto linear=(fast_srgb || crypto_rows)?OIIO::ImageSpec(w,h,components,OIIO::TypeDesc::FLOAT):spec;
+                            if(crypto_rows)detail::copy_crypto_preview_metadata(spec,linear);
                             linear.set_format(OIIO::TypeDesc::FLOAT);
                             linear.channelformats.clear();
                             linear.erase_attribute("ICCProfile");linear.attribute("oiio:UnassociatedAlpha",0);
