@@ -262,6 +262,21 @@ std::size_t crypto_source_pixel_bytes(const CryptoLayout& layout) {
         maximum=std::max(maximum,channel_plan(layout.parts.at(layer.part),layer.channels,true).pixel_bytes);
     return maximum;
 }
+
+void copy_crypto_preview_metadata(const OIIO::ImageSpec& source,OIIO::ImageSpec& preview) {
+    // Carry only geometry-related metadata into previews. The source specs
+    // used for selection may also contain manifests or unrelated attributes.
+    for(const char* name:{"PixelAspectRatio","XResolution","YResolution"})
+        if(source.find_attribute(name))preview.attribute(name,source.get_float_attribute(name));
+    const auto unit=source.get_string_attribute("ResolutionUnit");
+    for(const char* name:{"none","in","inch","cm","m","meter"})
+        if(OIIO::Strutil::iequals(unit,name)) {
+            preview.attribute("ResolutionUnit",name);
+            break;
+        }
+    if(source.find_attribute("Orientation"))preview.attribute("Orientation",source.get_int_attribute("Orientation",1));
+}
+
 std::optional<CryptoRowProbe> probe_crypto_rows(const std::string& path,const CryptoLayout& layout,
     InvalidData invalid,int /*threads*/) {
     // Decode and map synchronously with one retained Core pipeline.
@@ -361,8 +376,13 @@ DataImage read_crypto_image(OIIO::ImageInput& input,const CryptoLayout& layout,I
         },OIIO::paropt(threads,OIIO::paropt::SplitDir::Y,1));
         result.mapping_ms+=ms(tick);
     }
-    auto tick=Clock::now();auto mapped=spec;mapped.nchannels=4;mapped.set_format(OIIO::TypeDesc::FLOAT);mapped.channelnames={"R","G","B","A"};mapped.alpha_channel=3;mapped.z_channel=-1;
-    mapped.erase_attribute("ICCProfile");mapped.attribute("oiio:UnassociatedAlpha",0);result.image.reset(mapped);
+    auto tick=Clock::now();
+    OIIO::ImageSpec mapped;
+    mapped.copy_dimensions(spec);
+    mapped.nchannels=4;mapped.set_format(OIIO::TypeDesc::FLOAT);mapped.channelnames={"R","G","B","A"};mapped.alpha_channel=3;mapped.z_channel=-1;
+    copy_crypto_preview_metadata(spec,mapped);
+    mapped.attribute("oiio:UnassociatedAlpha",0);
+    result.image.reset(mapped);
     auto* target=static_cast<float*>(result.image.localpixels());if(!target)throw FileFailure("conversion_failed","cannot allocate Cryptomatte overview");
     for(std::size_t p=0;p<pixels;++p)
         finish_pixel(sums.data()+p*4,bad[p]!=0,invalid,result.statistics,target+p*4);

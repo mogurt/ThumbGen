@@ -22,15 +22,20 @@ key='PATH' if os.name=='nt' else 'LD_LIBRARY_PATH';env[key]=str(args.runtime_dir
 validator=Draft202012Validator(json.loads((args.schema_dir/'protocol-v1.schema.json').read_text(encoding='utf-8')))
 jobs_validator=Draft202012Validator(json.loads((args.schema_dir/'jobs-v1.schema.json').read_text(encoding='utf-8')))
 
-def png(path):
-    data=Path(path).read_bytes();assert data[:8]==b'\x89PNG\r\n\x1a\n';position=8;compressed=bytearray();header=None
+def png_chunks(data):
+    assert data[:8]==b'\x89PNG\r\n\x1a\n';position=8
     while position+12<=len(data):
         count=struct.unpack_from('>I',data,position)[0];tag=data[position+4:position+8];payload=data[position+8:position+8+count]
         assert len(payload)==count and zlib.crc32(tag+payload)==struct.unpack_from('>I',data,position+8+count)[0]
-        if tag==b'IHDR':header=struct.unpack('>IIBBBBB',payload)
-        if tag==b'IDAT':compressed.extend(payload)
+        yield tag,payload
         position+=count+12
         if tag==b'IEND':break
+
+def png(path):
+    compressed=bytearray();header=None
+    for tag,payload in png_chunks(Path(path).read_bytes()):
+        if tag==b'IHDR':header=struct.unpack('>IIBBBBB',payload)
+        if tag==b'IDAT':compressed.extend(payload)
     width,height,depth,kind,compression,filtering,interlace=header
     assert depth==8 and kind in (2,6) and (compression,filtering,interlace)==(0,0,0)
     channels=3 if kind==2 else 4;stride=width*channels;raw=zlib.decompress(compressed);assert len(raw)==height*(stride+1)
@@ -48,6 +53,24 @@ def png(path):
             row[x]=(row[x]+prediction)&255
         pixels.extend(tuple(row[x:x+channels]) for x in range(0,stride,channels));previous=row
     return width,height,pixels
+
+def jpeg_geometry_and_density(data):
+    assert data[:2]==b'\xff\xd8'
+    position=2;size=density=None
+    while position+4<=len(data):
+        assert data[position]==0xff
+        marker=data[position+1]
+        if marker==0xda:break
+        length=struct.unpack_from('>H',data,position+2)[0]
+        payload=data[position+4:position+2+length]
+        assert length>=2 and len(payload)==length-2
+        if marker==0xe0 and payload.startswith(b'JFIF\0'):
+            density=struct.unpack_from('>BHH',payload,7)
+        if marker in (0xc0,0xc1,0xc2):
+            height,width=struct.unpack_from('>HH',payload,1)
+            size=(width,height)
+        position+=2+length
+    return size,density
 
 EXPECTED=[(194,72,209),(178,148,123),(194,72,209),(0,0,0),(47,107,44),(83,163,162),(200,47,238),(172,173,94)]
 MATRIX_WIDTH,MATRIX_HEIGHT=137,513
@@ -189,6 +212,30 @@ class Cryptomatte(unittest.TestCase):
         self.convert('valid','--background','white');pixels=png(self.output)[2];self.assertEqual(pixels[3],(255,255,255));self.assertEqual(pixels[4],(175,235,171))
         self.output=self.directory/'transparent.png';self.convert('valid','--background','transparent');pixels=png(self.output)[2]
         self.assertEqual(pixels[3],(0,0,0,0));self.assertEqual(pixels[4],(94,214,87,128))
+    def test_pixel_aspect_and_density_match_buffered_preview(self):
+        for source,png_density,jpeg_density in (
+            ('aspect',(100,200,0),(0,72,36)),
+            ('aspect_density',(2834,5669,1),(1,72,36)),
+        ):
+            for fmt,background in (('png',''),('png','transparent'),('jpg',''),('jpg','white')):
+                for budget in (64,8):
+                    with self.subTest(source=source,format=fmt,background=background,budget=budget):
+                        self.output=self.directory/f'{source}-{budget}-{background}.{fmt}'
+                        options=('--background',background) if background else ()
+                        result=self.convert(source,'--size','4x4','--max-decode-mib',str(budget),*options)
+                        output=result['outputs'][0]
+                        self.assertEqual((output['width'],output['height']),(4,2))
+                        self.assertEqual(result['execution']['admission_mib']>8,budget==64)
+                        self.assertTrue(result['cryptomatte']['manifest']['embedded_attribute'])
+                        data=self.output.read_bytes()
+                        if fmt=='png':
+                            chunks=dict(png_chunks(data))
+                            self.assertEqual(struct.unpack_from('>II',chunks[b'IHDR']),(4,2))
+                            self.assertEqual(struct.unpack('>IIB',chunks.get(b'pHYs',b'\0'*9)),png_density)
+                        else:
+                            self.assertEqual(jpeg_geometry_and_density(data),((4,2),jpeg_density))
+                        self.assertNotIn(b'cryptomatte/test123/manifest',data)
+                        self.assertNotIn(b'synthetic unrelated attribute',data)
     def test_negative_window_and_orientation(self):
         self.convert('window');width,height,pixels=png(self.output);self.assertEqual((width,height),(6,4))
         self.assertEqual(pixels,[EXPECTED[0] if x in (2,3) and y in (1,2) else (0,0,0) for y in range(4) for x in range(6)])
