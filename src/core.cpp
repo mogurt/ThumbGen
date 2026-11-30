@@ -1327,6 +1327,7 @@ Json Engine::convert(const Job& job) {
             stage="decode";tick=Clock::now();in->close();verify_source();
             detail::DeepReadOutput output;
             output.mode=transparent?detail::DeepOutputMode::associated_rgba:detail::DeepOutputMode::opaque_rgba;
+            output.clamp_small_negative_alpha=job.options.deep_mode=="flatten" && chosen.candidate.kind=="colour";
             if(white_background) {
                 // White is specified in the working linear basis. Transform a
                 // single opaque pixel back to source before Deep composition.
@@ -1354,6 +1355,9 @@ Json Engine::convert(const Job& job) {
             if(transparent)for(std::size_t p=0;p<deep_image.bytes/sizeof(float);p+=4)
                 if(deep_image.pixels[p+3]==0 && (deep_image.pixels[p]!=0 || deep_image.pixels[p+1]!=0 || deep_image.pixels[p+2]!=0))
                     throw Failure("deep_transparency_unsupported","Straight PNG/WebP cannot represent zero-alpha Deep emission; choose an opaque background");
+            if(deep_image.alpha_normalized_samples)
+                r["warnings"].push_back("TG_DEEP_ALPHA_NORMALIZED samples="+std::to_string(deep_image.alpha_normalized_samples)+
+                    " min_original_alpha="+Json(deep_image.minimum_original_alpha).dump());
         } else {
             const size_t total_limit=job.options.max_decode_mib*1024ULL*1024ULL;
             if(use_icc && total_limit<detail::cms_reservation)throw Failure("decode_limit_exceeded","ICC reservation exceeds decode budget");

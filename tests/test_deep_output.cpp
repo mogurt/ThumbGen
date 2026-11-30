@@ -2,8 +2,10 @@
 #include "deep_flatten.h"
 #include "deep_reference.h"
 #include "deep_background_reference.h"
+#include <thumbgen/core.h>
 #include <OpenImageIO/imagebuf.h>
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -15,15 +17,31 @@ namespace fs=std::filesystem;
 using namespace thumbgen::detail;
 static void require(bool value,const std::string& why){if(!value)throw std::runtime_error(why);}
 static DeepChannels channels(bool scalar=false){return {{"R","G","B"},scalar?std::array<std::string,3>{"A","A","A"}:std::array<std::string,3>{"AR","AG","AB"},"Z","Zback"};}
-static void fixture(const fs::path& path,const std::vector<DeepSample>& samples,bool tiled=false,int width=1,int height=1,bool checker=false){
-    OIIO::ImageSpec spec(width,height,9,OIIO::TypeDesc::FLOAT);spec.deep=true;spec.channelnames={"R","G","B","AR","AG","AB","Z","Zback","A"};spec.alpha_channel=8;spec.z_channel=6;spec.attribute("compression","zips");spec.x=spec.full_x=-3;spec.y=spec.full_y=4;
+enum class Layout {components,shared,grey,opacity};
+static void fixture(const fs::path& path,const std::vector<DeepSample>& samples,bool tiled=false,int width=1,int height=1,bool checker=false,Layout layout=Layout::components){
+    std::vector<std::string> names;
+    switch(layout) {
+    case Layout::components:names={"R","G","B","AR","AG","AB","A","Z","Zback"};break;
+    case Layout::shared:names={"R","G","B","A","Z","Zback"};break;
+    case Layout::grey:names={"Y","A","Z","Zback"};break;
+    case Layout::opacity:names={"A","Z","Zback"};break;
+    }
+    OIIO::ImageSpec spec(width,height,int(names.size()),OIIO::TypeDesc::FLOAT);spec.deep=true;spec.channelnames=names;
+    spec.alpha_channel=spec.nchannels-3;spec.z_channel=spec.nchannels-2;spec.attribute("compression","zips");spec.x=spec.full_x=-3;spec.y=spec.full_y=4;
     OIIO::ImageBuf image(spec);if(tiled)image.set_write_tiles(2,2,1);
     for(int y=0;y<height;++y)for(int x=0;x<width;++x){
-    auto count=checker && (x+y)%2?0:samples.size();image.set_deep_samples(x-3,y+4,0,int(count));
-    for(std::size_t s=0;s<count;++s){
-        for(int c=0;c<3;++c){image.set_deep_value(x-3,y+4,0,c,int(s),samples[s].colour[c]);image.set_deep_value(x-3,y+4,0,c+3,int(s),samples[s].alpha[c]);}
-        image.set_deep_value(x-3,y+4,0,6,int(s),samples[s].z);image.set_deep_value(x-3,y+4,0,7,int(s),samples[s].zback);image.set_deep_value(x-3,y+4,0,8,int(s),samples[s].alpha[0]);
-    }
+        auto count=checker && (x+y)%2?0:samples.size();image.set_deep_samples(x-3,y+4,0,int(count));
+        for(std::size_t s=0;s<count;++s){
+            const auto& sample=samples[s];
+            if(layout==Layout::grey)image.set_deep_value(x-3,y+4,0,0,int(s),sample.colour[0]);
+            if(layout==Layout::shared || layout==Layout::components)
+                for(int c=0;c<3;++c)image.set_deep_value(x-3,y+4,0,c,int(s),sample.colour[c]);
+            if(layout==Layout::components)
+                for(int c=0;c<3;++c)image.set_deep_value(x-3,y+4,0,c+3,int(s),sample.alpha[c]);
+            image.set_deep_value(x-3,y+4,0,spec.alpha_channel,int(s),sample.alpha[0]);
+            image.set_deep_value(x-3,y+4,0,spec.z_channel,int(s),sample.z);
+            image.set_deep_value(x-3,y+4,0,spec.z_channel+1,int(s),sample.zback);
+        }
     }
     require(image.write(path.u8string()),image.geterror());
 }
@@ -32,10 +50,83 @@ template<class Function> static void rejected(const char* code,Function function
     throw std::runtime_error("unsupported Deep output accepted");
 }
 static std::string bytes(const fs::path& path){std::ifstream input(path,std::ios::binary);return {std::istreambuf_iterator<char>(input),{}};}
+static thumbgen::Job preview_job(const fs::path& source,const fs::path& output){
+    thumbgen::Job job;
+    job.input=source.u8string();
+    job.options.deep_mode="flatten";
+    job.options.input_space="linear";
+    job.options.ocio_config="ocio://default";
+    job.options.threads=1;
+    job.outputs.push_back({output.u8string(),"png",3,3,90});
+    return job;
+}
+static void alpha_normalization(const fs::path& root){
+    constexpr float boundary=-0x1p-16f,inside=-0x1p-20f;
+    const auto path=root/"alpha.exr",reference_path=root/"alpha-reference.exr";
+    const auto preview=root/"alpha.png",reference=root/"alpha-reference.png";
+    thumbgen::Engine engine;
+    for(bool volume:{false,true}){
+        const auto layout=volume?Layout::components:Layout::shared;
+        std::vector<DeepSample> samples={
+            {1,volume?3.f:1.f,{0,-0.f,0},volume?std::array<float,3>{inside,boundary,.375f}:std::array<float,3>{inside,inside,inside}},
+            {2,2,{.25f,.125f,.375f},{.5f,.5f,.5f}},
+        };
+        fixture(path,samples,volume,3,3,true,layout);
+        const auto original=bytes(path);
+        rejected("deep_value_invalid",[&]{read_deep_image(path,0,channels(!volume));});
+        auto job=preview_job(path,preview);
+        job.options.background=volume?"white":"transparent";
+        auto result=engine.convert(job);
+        require(result["status"]=="success",result.dump());
+        const std::string warning=result["warnings"].at(0);
+        const std::string prefix="TG_DEEP_ALPHA_NORMALIZED samples=5 min_original_alpha=";
+        require(result["warnings"].size()==1 && warning.rfind(prefix,0)==0 &&
+            std::stod(warning.substr(prefix.size()))==double(volume?boundary:inside),result.dump());
+        require(bytes(path)==original,"Alpha normalization changed source EXR");
+
+        samples[0].alpha={0,0,volume?.375f:0.f};
+        fixture(reference_path,samples,volume,3,3,true,layout);
+        const auto strict=read_deep_image(reference_path,0,channels(!volume));
+        const auto tolerant=read_deep_image(reference_path,0,channels(!volume),{}, {},{DeepOutputMode::components,{},true});
+        require(!tolerant.alpha_normalized_samples && tolerant.bytes==strict.bytes &&
+            std::equal(strict.pixels.get(),strict.pixels.get()+strict.bytes/sizeof(float),tolerant.pixels.get()),
+            "Alpha tolerance changed a read requiring no corrections");
+        job.input=reference_path.u8string();job.outputs[0].path=reference.u8string();
+        auto clean=engine.convert(job);
+        require(clean["status"]=="success" && clean["warnings"].empty(),clean.dump());
+        require(bytes(preview)==bytes(reference),"Alpha normalization changed preview relative to pre-clamped source");
+        fs::remove(preview);fs::remove(reference);
+    }
+
+    auto rejected_preview=[&](const std::vector<DeepSample>& samples,Layout layout,const char* code){
+        fixture(path,samples,false,1,1,false,layout);
+        auto job=preview_job(path,preview);
+        if(layout==Layout::opacity){job.options.deep_mode.clear();job.options.visualization="auto";}
+        auto result=engine.convert(job);
+        require(result["status"]=="failed" && result["error"]["code"]==code &&
+            result["outputs"].empty() && !fs::exists(preview),result.dump());
+        for(const auto& warning:result["warnings"])
+            require(warning.get<std::string>().rfind("TG_DEEP_ALPHA_NORMALIZED",0)!=0,result.dump());
+    };
+    const auto inf=std::numeric_limits<float>::infinity(),nan=std::numeric_limits<float>::quiet_NaN();
+    for(float alpha:{std::nextafter(boundary,-inf),nan,inf,-inf,std::nextafter(1.f,inf)})
+        rejected_preview({{1,1,{0,0,0},{alpha,alpha,alpha}}},Layout::shared,"deep_value_invalid");
+    rejected_preview({{1,1,{0,0,.125f},{inside,.5f,.5f}}},Layout::components,"deep_value_invalid");
+    rejected_preview({{1,1,{0,0,nan},{inside,inside,inside}}},Layout::shared,"deep_value_invalid");
+    rejected_preview({{-1,1,{0,0,0},{inside,inside,inside}}},Layout::shared,"deep_value_invalid");
+    rejected_preview({{1,inf,{0,0,0},{inside,inside,inside}}},Layout::shared,"deep_depth_unsupported");
+    rejected_preview({{inf,inf,{0,0,0},{inside,inside,inside}}},Layout::shared,"deep_value_invalid");
+    rejected_preview({{1,1,{0,0,0},{inside,inside,inside}}},Layout::grey,"deep_value_invalid");
+    rejected_preview({{1,1,{0,0,0},{inside,inside,inside}}},Layout::opacity,"deep_value_invalid");
+    const float max=std::numeric_limits<float>::max();
+    rejected_preview({{1,1,{max,0,0},{}},{2,2,{max,0,0},{}},{3,3,{0,0,0},{inside,inside,inside}}},
+        Layout::shared,"deep_value_invalid");
+}
 int main(){
     try{
         auto root=fs::temp_directory_path()/("thumbgen-deep-output-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));require(fs::create_directory(root),"cannot reserve output fixture directory");
         struct Cleanup{fs::path path;~Cleanup(){std::error_code error;if(path.parent_path()==fs::temp_directory_path())fs::remove_all(path,error);}}cleanup{root};
+        alpha_normalization(root);
         std::string original_json,background_json;for(const auto* part:deep_reference_json_parts)original_json+=part;for(const auto* part:deep_background_reference_json_parts)background_json+=part;
         auto source=nlohmann::json::parse(original_json),reference=nlohmann::json::parse(background_json);require(source["cases"].size()==reference["cases"].size(),"background cases missing");
         auto path=root/"source.exr";int comparisons=0;

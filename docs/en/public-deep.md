@@ -29,6 +29,10 @@ The result reports `deep.policy = "deep-opacity-sweep-v1"` and a `TG_EXR_AUTO_DE
 
 Deep scanline / tiled level 0 is supported with HALF / FLOAT color, Alpha and depth channels. NONE, RLE and ZIPS compression are available; query `capabilities --json` for other compression support. Missing channels, unsupported layouts and exceeded sample limits produce errors.
 
+With explicit RGB flattening, a sample with finite depths and all three associated RGB values exactly zero has any selected Alpha in `[-2⁻¹⁶, 0)` clamped to zero before compositing. This applies to shared or per-channel Alpha. Automatic opacity and luminance previews retain strict Alpha validation. All other invalid sample values still cause errors.
+
+When a preview succeeds with this correction, JSON result `warnings` contains one `TG_DEEP_ALPHA_NORMALIZED samples=<count> min_original_alpha=<value>` entry. The count is the number of affected samples across the selected part, and the minimum is the most negative Alpha value corrected. The source EXR is unchanged.
+
 The default limit is 4096 samples per pixel; adjust it with `--deep-samples-per-pixel`. `--max-decode-mib` defaults to 512 and controls decode buffers. Large Deep files may need a higher limit, with additional memory for the full canvas and output.
 
 ## Background and transparency
