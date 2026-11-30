@@ -27,4 +27,4 @@ thumbgen convert crypto.exr --output crypto.png --visualize cryptomatte --channe
 thumbgen convert crypto.exr --output-dir previews --format jpeg --size 960x960 --size 425x260 --preset balanced --visualize cryptomatte --channels CryptoObject --max-decode-mib 512 --memory-budget-mib 2048
 ```
 
-使用 `balanced` 时，符合条件的平面 EXR 只需读取一次所选家族，即可生成最多两种预览尺寸。单任务解码预算涵盖解码器、行缓冲区、缩放缓冲区及输出。其他布局和预设仍使用带预算检查的整图路径。详见[大图预览](large-previews.md)。
+使用 `balanced` 时，符合条件的 ZIP 或 ZIPS 压缩单 part 扫描线 EXR 只需读取一次所选家族，即可生成最多两种预览尺寸。单任务解码预算涵盖解码器、行缓冲区、缩放缓冲区及输出。其他布局和预设仍使用带预算检查的整图路径。`balanced` 预设下，两条路径都使用三角滤波，缩放后的像素取整可能略有差异。详见[大图预览](large-previews.md)。
