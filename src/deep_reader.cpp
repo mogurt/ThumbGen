@@ -132,6 +132,20 @@ struct Pipeline {
 struct Plan {
     std::array<const std::string*,8> names{};std::array<int,8> mapping{};std::size_t count=0,source_bytes=0;
 };
+void normalize_alpha(DeepSample& sample,DeepImage& image) {
+    if(sample.colour[0]!=0 || sample.colour[1]!=0 || sample.colour[2]!=0 ||
+       !std::isfinite(sample.z) || !std::isfinite(sample.zback))return;
+    constexpr float minimum=-0x1p-16f;
+    bool normalized=false;
+    for(auto& alpha:sample.alpha) {
+        if(alpha>=minimum && alpha<0) {
+            image.minimum_original_alpha=std::min(image.minimum_original_alpha,alpha);
+            alpha=0;
+            normalized=true;
+        }
+    }
+    if(normalized)++image.alpha_normalized_samples;
+}
 struct CountsGuard {const std::int32_t* counts;std::size_t bytes;};
 exr_result_t unchanged_counts(exr_decode_pipeline_t* pipeline) noexcept {
     const auto& guard=*static_cast<CountsGuard*>(pipeline->decoding_user_data);
@@ -270,6 +284,7 @@ DeepImage read_deep_image(const std::filesystem::path& path,int part,const DeepC
                     if(count>maximum || count>samples-offset)throw DeepFailure("deep_decode_failed","Deep sample counts changed during decode");
                     for(std::size_t s=0;s<count;++s){auto& sample=pixel_samples[s];sample.z=value(6,s,0);sample.zback=value(7,s,sample.z);
                         for(int c=0;c<3;++c){sample.colour[c]=value(c,s,0);sample.alpha[c]=value(c+3,s,1);}
+                        if(output.clamp_small_negative_alpha)normalize_alpha(sample,image);
                     }
                     auto flat=kernel.flatten(pixel_samples.get(),count);
                     auto destination=(std::size_t(origin_y+y-window.min.y)*image.width+std::size_t(origin_x+x-window.min.x))*image.components;

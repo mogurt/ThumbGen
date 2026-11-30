@@ -30,6 +30,8 @@ struct DeepReadOutput {
     DeepOutputMode mode=DeepOutputMode::components;
     // In the same linear space as the source. Used only by opaque_rgba.
     std::array<double,3> background{};
+    // Enabled only by the caller for explicit Deep RGB previews.
+    bool clamp_small_negative_alpha=false;
 };
 struct DeepImage {
     int x=0,y=0,width=0,height=0;
@@ -43,6 +45,8 @@ struct DeepImage {
     // Excludes our reserved output/plane/kernel arrays and process memory.
     std::size_t core_allocation_requests=0;
     std::uint64_t samples=0,chunks=0;
+    std::uint64_t alpha_normalized_samples=0;
+    float minimum_original_alpha=0;
 };
 using DeepCheckpoint=std::function<void(const char* phase)>;
 DeepImage read_deep_image(const std::filesystem::path& path,int part,const DeepChannels& channels,
