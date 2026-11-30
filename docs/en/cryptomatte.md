@@ -20,3 +20,11 @@ A batch can mix ordinary and Cryptomatte previews. On each Cryptomatte job, set 
 ID colors are stable across frames rather than randomized from image content. Invalid values use `--invalid-values black|magenta|error`, defaulting to magenta.
 
 External manifests are not used to select named objects. Deep Cryptomatte is not supported. PNG is recommended for retaining preview colors and transparent edges.
+
+## Bounded previews
+
+```sh
+thumbgen convert crypto.exr --output-dir previews --format jpeg --size 960x960 --size 425x260 --preset balanced --visualize cryptomatte --channels CryptoObject --max-decode-mib 512 --memory-budget-mib 2048
+```
+
+With the balanced preset, eligible flat EXRs feed up to two preview sizes from a single pass over the selected family. The decode budget covers the decoder, row and resize buffers, and the outputs. Other layouts and presets use the existing budget-checked full-image path. See [large image previews](large-previews.md).
