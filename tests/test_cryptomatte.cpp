@@ -1,6 +1,8 @@
 #include "cryptomatte.h"
 #include "files.h"
 #include <OpenImageIO/half.h>
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -42,6 +44,121 @@ static void metadata(OIIO::ImageSpec& spec,const std::string& prefix="cryptomatt
     spec.attribute(prefix+"/name","Object");spec.attribute(prefix+"/hash","MurmurHash3_32");spec.attribute(prefix+"/conversion","uint32_to_float32");
     spec.attribute("DateTime","2000:01:01 00:00:00");
 }
+static constexpr int matrix_width=137,matrix_height=513,matrix_ranks=12;
+static constexpr std::uint32_t unused_id=0x7fc00001U;
+enum class MatrixSample { all_ranks, final_rank, clear, signed_ranks, bad_coverage, bad_id };
+
+static void write_matrix(const fs::path& path,OIIO::ImageSpec spec,const char* compression,
+                         bool mixed,bool invalid=false,bool stress=false) {
+    spec.attribute("compression",compression);
+    metadata(spec);
+    spec.channelformats.assign(spec.nchannels,OIIO::TypeDesc::FLOAT);
+    for(int c=0;c<spec.nchannels;++c) {
+        spec.channelnames[c]="Object0"+std::to_string(c/4)+"."+"RGBA"[c%4];
+        if(mixed && c%4==1)spec.channelformats[c]=OIIO::TypeDesc::HALF;
+    }
+    const auto pixel_bytes=spec.pixel_bytes(true);
+    auto pack_pixel=[&](MatrixSample sample) {
+        std::vector<unsigned char> pixel(pixel_bytes);
+        auto* dst=pixel.data();
+        for(int rank=0;rank<matrix_ranks;++rank) {
+            std::uint32_t id=unused_id;
+            float coverage=0.0f;
+            if(sample==MatrixSample::all_ranks){id=bunny;coverage=0.0625f;}
+            if(sample==MatrixSample::final_rank && rank==11){id=other;coverage=0.5f;}
+            if(sample==MatrixSample::signed_ranks && (rank==0 || rank==11)) {
+                id=bunny;coverage=rank==0?0.25f:-0.125f;
+            }
+            if(sample==MatrixSample::bad_coverage && rank==10)coverage=std::numeric_limits<float>::infinity();
+            if(sample==MatrixSample::bad_id && rank==11)coverage=0.25f;
+            std::memcpy(dst,&id,sizeof(id));dst+=sizeof(id);
+            if(spec.channelformat(rank*2+1)==OIIO::TypeDesc::HALF) {
+                const half value(coverage);
+                std::memcpy(dst,&value,sizeof(value));dst+=sizeof(value);
+            } else {
+                std::memcpy(dst,&coverage,sizeof(coverage));dst+=sizeof(coverage);
+            }
+        }
+        return pixel;
+    };
+    const std::array samples{pack_pixel(MatrixSample::all_ranks),pack_pixel(MatrixSample::final_rank),
+        pack_pixel(MatrixSample::clear),pack_pixel(MatrixSample::signed_ranks),
+        pack_pixel(MatrixSample::bad_coverage),pack_pixel(MatrixSample::bad_id)};
+
+    // Reuse one 16-row buffer for large fixtures. Broad horizontal and vertical
+    // bands compress well without reducing the declared data window or ranks.
+    constexpr int strip_rows=16;
+    const auto row_bytes=std::size_t(spec.width)*pixel_bytes;
+    std::vector<unsigned char> strip(strip_rows*row_bytes);
+    auto output=OIIO::ImageOutput::create(path.u8string());
+    require(bool(output),OIIO::geterror());
+    require(output->open(path.u8string(),spec),output->geterror());
+    int previous_band=-1;
+    for(int y=0;y<spec.height;y+=strip_rows) {
+        const int rows=std::min(strip_rows,spec.height-y);
+        const int band=y/(strip_rows*31);
+        if(!stress || band!=previous_band) {
+            for(int row=0;row<rows;++row)for(int x=0;x<spec.width;++x) {
+                int index=stress?(x/257+band)%4:(x+y+row)%4;
+                if(invalid && x==3 && y+row==64)index=4;
+                if(invalid && x==spec.width-1 && y+row==spec.height-1)index=5;
+                std::memcpy(strip.data()+std::size_t(row)*row_bytes+std::size_t(x)*pixel_bytes,
+                            samples[index].data(),pixel_bytes);
+            }
+            previous_band=band;
+        }
+        require(output->write_scanlines(spec.y+y,spec.y+y+rows,spec.z,OIIO::TypeDesc::UNKNOWN,strip.data()),
+                output->geterror());
+    }
+    require(output->close(),output->geterror());
+}
+
+static void matrix_fixtures(const fs::path& root,Json& files) {
+    OIIO::ImageSpec spec(matrix_width,matrix_height,matrix_ranks*2,OIIO::TypeDesc::FLOAT);
+    auto save=[&](const char* kind,const char* compression,bool mixed,bool invalid=false) {
+        auto path=root/(std::string(kind)+".exr");
+        write_matrix(path,spec,compression,mixed,invalid);
+        files[kind]=path.u8string();
+    };
+    save("matrix_zip_full","zip",false);
+    save("matrix_fallback_rle","rle",false);
+    spec.x=spec.full_x=-19;
+    spec.y=spec.full_y=23;
+    save("matrix_zips_shifted","zips",true);
+    spec.full_x=spec.x-3;spec.full_y=spec.y-2;
+    spec.full_width=spec.width+9;spec.full_height=spec.height+6;
+    save("matrix_zip_padded","zip",true);
+    save("matrix_zips_invalid","zips",true,true);
+
+    spec=OIIO::ImageSpec(769,1025,matrix_ranks*2,OIIO::TypeDesc::FLOAT);
+    save("budget_zip","zip",true);
+    save("budget_rle","rle",true);
+
+    spec=OIIO::ImageSpec(8,3,matrix_ranks*2,OIIO::TypeDesc::FLOAT);
+    spec.attribute("PixelAspectRatio",2.0f);
+    spec.attribute("cryptomatte/test123/manifest","synthetic family manifest");
+    spec.attribute("ImageDescription","synthetic unrelated attribute "+std::string(4096,'x'));
+    save("aspect","zips",true);
+    spec.attribute("XResolution",72.0f);
+    spec.attribute("ResolutionUnit","in");
+    save("aspect_density","zips",true);
+}
+
+static Json stress_fixtures(const fs::path& root) {
+    require(fs::create_directory(root),"fixture directory already exists");
+    OIIO::attribute("threads",1);
+    OIIO::attribute("exr_threads",1);
+    Json files;
+    for(const int width:{12000,16000}) {
+        const auto name=std::to_string(width)+(width==12000?"-zip":"-zips");
+        const auto path=root/(name+".exr");
+        OIIO::ImageSpec spec(width,width/2,matrix_ranks*2,OIIO::TypeDesc::FLOAT);
+        write_matrix(path,spec,width==12000?"zip":"zips",true,false,true);
+        files[name]=path.u8string();
+    }
+    return files;
+}
+
 static void object_family_fixtures(const fs::path& root,Json& files) {
     auto save=[&](const char* fixture,const char* object,const char* secondary) {
         const std::string family=object,other_family=secondary,kind=fixture;
@@ -168,13 +285,59 @@ static Json fixtures(const fs::path& root) {
     std::memcpy(pixels,&other,sizeof(other));pixels[1]=0.75f;
     require(output->write_image(OIIO::TypeDesc::FLOAT,pixels),output->geterror());require(output->close(),output->geterror());result["split"]=path.u8string();
     object_family_fixtures(root,result);
+    matrix_fixtures(root,result);
     return result;
 }
+
+static void check_matrix(const Json& files) {
+    constexpr std::size_t reference_limit=8*1024*1024;
+    for(const std::string kind:{"matrix_zip_full","matrix_zips_shifted","matrix_zip_padded","matrix_zips_invalid"}) {
+        auto source=OIIO::ImageInput::open(files[kind].get<std::string>());
+        require(bool(source),OIIO::geterror());
+        auto spec=source->spec();
+        auto layout=crypto_layout({spec},"Object");
+        require(layout.layers.size()==6 && layout.channel_names.size()==24,kind+": lost ranks");
+        const bool zipped_per_row=kind.find("zips")!=std::string::npos;
+        require(spec.get_string_attribute("compression")== (zipped_per_row?"zips":"zip"),kind+": wrong fixture compression");
+        const auto& channels=layout.layers.back().channels;
+        const auto first_coverage=kind=="matrix_zip_full"?OIIO::TypeDesc::FLOAT:OIIO::TypeDesc::HALF;
+        require(spec.channelformat(channels[1])==first_coverage && spec.channelformat(channels[3])==OIIO::TypeDesc::FLOAT,
+                kind+": fixture coverage types changed");
+        auto image=read_crypto_image(*source,layout,InvalidData::magenta,reference_limit,1);
+        require(source->close(),kind+": close scanline matrix");
+        const auto& mapped=image.image.spec();
+        require(mapped.x==spec.x && mapped.y==spec.y && mapped.full_x==spec.full_x && mapped.full_y==spec.full_y &&
+            mapped.full_width==spec.full_width && mapped.full_height==spec.full_height,kind+": window changed");
+        const bool invalid=kind=="matrix_zips_invalid";
+        require(image.statistics.invalid_pixels==(invalid?2U:0U) && image.statistics.clipped_components==0,
+                kind+": invalid/clipped component counts");
+        const auto* pixels=static_cast<const float*>(image.image.localpixels());
+        constexpr float alpha_by_sample[]={0.75f,0.5f,0.0f,0.125f};
+        for(int y=0;y<spec.height;++y)for(int x=0;x<spec.width;++x) {
+            const auto* rgba=pixels+(std::size_t(y)*spec.width+x)*4;
+            if(invalid && ((x==3 && y==64) || (x==spec.width-1 && y==spec.height-1))) {
+                require(rgba[0]==1 && rgba[1]==0 && rgba[2]==1 && rgba[3]==1,kind+": bad sample not mapped");
+            } else if(rgba[3]!=alpha_by_sample[(x+y)%4]) {
+                throw std::runtime_error(kind+": wrong coverage at "+std::to_string(x)+","+std::to_string(y));
+            }
+        }
+        source=OIIO::ImageInput::open(files[kind].get<std::string>());
+        require(bool(source),OIIO::geterror());
+        spec.tile_width=1; // Force the retained per-layer reader for the same samples.
+        auto reference=read_crypto_image(*source,crypto_layout({spec},"Object"),InvalidData::magenta,reference_limit,1);
+        const auto bytes=std::size_t(spec.width)*spec.height*4*sizeof(float);
+        require(std::memcmp(pixels,reference.image.localpixels(),bytes)==0,kind+": all-rank and per-layer pixels differ");
+        require(source->close(),kind+": close reference matrix");
+    }
+}
+
 static int run(const std::vector<fs::path>& args) {
     try {
         if(args.size()==3 && args[1]=="--fixtures"){std::cout<<fixtures(args[2]).dump()<<'\n';return 0;}
+        if(args.size()==3 && args[1]=="--stress-fixtures"){std::cout<<stress_fixtures(args[2]).dump()<<'\n';return 0;}
         auto root=fs::temp_directory_path()/("thumbgen-crypto-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));auto files=fixtures(root);
         struct Cleanup{fs::path root;~Cleanup(){std::error_code ec;if(root.parent_path()==fs::temp_directory_path())fs::remove_all(root,ec);}}cleanup{root};
+        check_matrix(files);
         auto input=OIIO::ImageInput::open(files["valid"].get<std::string>());require(bool(input),OIIO::geterror());
         auto layout=crypto_layout({input->spec()},"Object");require(layout.layers.size()==3 && layout.channel_names.size()==12,"metadata/rank discovery");
         auto image=read_crypto_image(*input,layout,InvalidData::error,1024*1024,3);require(input->close(),"close input");

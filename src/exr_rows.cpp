@@ -90,9 +90,12 @@ struct Window {
 };
 struct Selection {
     Window data,display;
-    int part,channel_count,tile_width,tile_height,components;
-    exr_pixel_type_t sample;
-    std::array<std::string,4> names;
+    int part,channel_count,tile_width,tile_height;
+    // Rank storage uses a word-aligned slot per native lane and retains all
+    // data-window pixels for statistics, including those outside the display.
+    bool rank_rows;
+    unsigned slot_bytes;
+    std::vector<std::pair<std::string,exr_pixel_type_t>> channels;
 };
 struct Layout {
     exr_storage_t storage;
@@ -100,9 +103,9 @@ struct Layout {
     int block_width,block_height;
     int first_tile=0,last_tile=-1,strip_x=0,strip_width=0;
     int copy_x,copy_y,copy_end_x,copy_end_y;
-    std::array<int,4> lanes{{-1,-1,-1,-1}};
+    std::vector<int> lanes;
     unsigned pixel_bytes,all_pixel_bytes=0;
-    std::uint64_t retained_bytes=0,codec_bytes=0;
+    std::uint64_t retained_bytes=0,codec_bytes=0,table_bytes=0;
 };
 
 std::optional<Layout> inspect(exr_const_context_t context,const Selection& selected) {
@@ -111,6 +114,8 @@ std::optional<Layout> inspect(exr_const_context_t context,const Selection& selec
     const exr_attr_chlist_t* channels=nullptr;
     int32_t chunks=0;
     const int part=selected.part;
+    int part_count=0;
+    if(selected.rank_rows && (exr_get_count(context,&part_count)!=EXR_ERR_SUCCESS || part_count!=1))return {};
     if(exr_get_storage(context,part,&layout.storage)!=EXR_ERR_SUCCESS ||
        exr_get_compression(context,part,&layout.compression)!=EXR_ERR_SUCCESS ||
        exr_get_data_window(context,part,&data)!=EXR_ERR_SUCCESS ||
@@ -120,6 +125,8 @@ std::optional<Layout> inspect(exr_const_context_t context,const Selection& selec
        !selected.data.matches(data) || !selected.display.matches(display) ||
        channels->num_channels!=selected.channel_count || chunks<=0 || chunks>chunk_count_limit)return {};
 
+    if(selected.rank_rows && (layout.storage!=EXR_STORAGE_SCANLINE ||
+       (layout.compression!=EXR_COMPRESSION_ZIP && layout.compression!=EXR_COMPRESSION_ZIPS)))return {};
     switch(layout.compression) {
     case EXR_COMPRESSION_NONE:
     case EXR_COMPRESSION_RLE:
@@ -147,24 +154,32 @@ std::optional<Layout> inspect(exr_const_context_t context,const Selection& selec
     } else return {};
 
     const auto& d=selected.data;
-    const auto& f=selected.display;
+    const auto& f=selected.rank_rows?d:selected.display;
     const auto nx=(std::uint64_t(d.w)+layout.block_width-1)/layout.block_width;
     const auto ny=(std::uint64_t(d.h)+layout.block_height-1)/layout.block_height;
     if(std::uint64_t(chunks)!=nx*ny)return {};
 
+    layout.lanes.resize(selected.channels.size(),-1);
     for(int c=0;c<channels->num_channels;++c) {
         const auto& channel=channels->entries[c];
         if(channel.x_sampling!=1 || channel.y_sampling!=1)return {};
         layout.all_pixel_bytes+=channel.pixel_type==EXR_PIXEL_HALF?2:4;
-        for(int i=0;i<selected.components;++i) {
-            if(selected.names[i]!=std::string_view(channel.name.str,channel.name.length))continue;
-            if(channel.pixel_type!=selected.sample || layout.lanes[i]!=-1)return {};
-            layout.lanes[i]=c;
-        }
     }
-    for(int i=0;i<selected.components;++i)if(layout.lanes[i]<0)return {};
-    const auto sample_bytes=selected.sample==EXR_PIXEL_HALF?2:4;
-    layout.pixel_bytes=selected.components*sample_bytes;
+    // Core's sorted channel table is independent of OIIO's channel order and
+    // rank aliases. Bind each native slot by the complete channel name.
+    const auto* end=channels->entries+channels->num_channels;
+    auto name=[](const exr_attr_chlist_entry_t& entry) {
+        return std::string_view(entry.name.str,entry.name.length);
+    };
+    for(std::size_t i=0;i<selected.channels.size();++i) {
+        const auto& [channel,type]=selected.channels[i];
+        const auto* lane=std::lower_bound(channels->entries,end,channel,
+            [&](const exr_attr_chlist_entry_t& entry,const std::string& key){return name(entry)<key;});
+        if(lane==end || name(*lane)!=channel || lane->pixel_type!=type)return {};
+        layout.lanes[i]=int(lane-channels->entries);
+    }
+    const auto sample_bytes=selected.slot_bytes;
+    layout.pixel_bytes=unsigned(selected.channels.size())*sample_bytes;
     const auto block_rows=std::min(d.h,layout.block_height);
     const auto max_chunk=std::uint64_t(std::min(d.w,layout.block_width))*block_rows*layout.all_pixel_bytes;
     if(max_chunk>chunk_limit)return {};
@@ -181,15 +196,19 @@ std::optional<Layout> inspect(exr_const_context_t context,const Selection& selec
     layout.strip_width=std::min(d.w,(layout.last_tile+1)*layout.block_width)-(layout.strip_x-d.x);
     // Guard the codec's interleave detection pointer arithmetic. Only the
     // interior strip is written, using coordinates relative to its origin.
-    layout.retained_bytes=std::uint64_t(layout.strip_width)*block_rows*layout.pixel_bytes+
-        2*std::uint64_t(channels->num_channels)*sample_bytes;
-    if(layout.retained_bytes>std::numeric_limits<std::size_t>::max())return {};
+    const auto row_bytes=checked_bytes_mul(layout.strip_width,layout.pixel_bytes);
+    const auto guard_bytes=checked_bytes_mul(2*std::uint64_t(channels->num_channels),sample_bytes);
+    layout.retained_bytes=checked_bytes_add(checked_bytes_mul(row_bytes,block_rows),guard_bytes);
+    if(row_bytes>std::numeric_limits<int32_t>::max() ||
+       layout.retained_bytes>std::numeric_limits<std::size_t>::max())return {};
     // Core keeps only the selected part's offset table. A compressed chunk
     // can need packed, unpacked and shuffle buffers for *all* source lanes.
     // The fixed codec allowance covers channel descriptors, allocator headers,
     // libdeflate state, and both PIZ Huffman scratch tables and lookup lists.
     const auto block_copies=layout.compression==EXR_COMPRESSION_NONE?1:3;
-    layout.codec_bytes+=std::uint64_t(chunks)*sizeof(std::uint64_t)+max_chunk*block_copies+4*bounded_mib;
+    layout.table_bytes=checked_bytes_mul(chunks,sizeof(std::uint64_t));
+    layout.codec_bytes=checked_bytes_add(metadata_limit+4*bounded_mib,
+        checked_bytes_add(layout.table_bytes,checked_bytes_mul(max_chunk,block_copies)));
     return layout;
 }
 
@@ -206,7 +225,7 @@ class ExrRows final:public NativeRowSource {
         const auto& s=selection_;
         const auto& l=layout_;
         const auto row_bytes=std::size_t(l.strip_width)*l.pixel_bytes;
-        const unsigned sample_bytes=l.pixel_bytes/s.components;
+        const unsigned sample_bytes=s.slot_bytes;
         const auto guard=std::size_t(s.channel_count)*sample_bytes;
         const auto local_y=block*l.block_height;
         const auto height=std::min(l.block_height,s.data.h-local_y);
@@ -229,7 +248,7 @@ class ExrRows final:public NativeRowSource {
                 initialized_=true;
             } else context_.check(exr_decoding_update(context_.value,s.part,&chunk,&pipeline_));
             const auto offset=guard+std::size_t(local_x-(l.strip_x-s.data.x))*l.pixel_bytes;
-            for(int i=0;i<s.components;++i) {
+            for(std::size_t i=0;i<s.channels.size();++i) {
                 auto& out=pipeline_.channels[l.lanes[i]];
                 out.user_pixel_stride=l.pixel_bytes;
                 out.user_line_stride=int32_t(row_bytes);
@@ -249,7 +268,7 @@ public:
         if(!layout || layout->compression!=plan.compression || layout->retained_bytes>plan.retained_bytes ||
            layout->codec_bytes>plan.codec_bytes)
             throw FileFailure("decode_failed","OpenEXR layout changed after admission");
-        layout_=*layout;
+        layout_=std::move(*layout);
         context_.ledger.limit=std::size_t(plan.codec_bytes);
         strip_.resize(std::size_t(layout_.retained_bytes));
     }
@@ -259,13 +278,14 @@ public:
     void read(int first,int last,void* destination) override {
         const auto& s=selection_;
         const auto& l=layout_;
-        if(first!=next_ || first<0 || first>=last || last>s.display.h || !destination)
+        const auto& window=s.rank_rows?s.data:s.display;
+        if(first!=next_ || first<0 || first>=last || last>window.h || !destination)
             throw FileFailure("decode_failed","OpenEXR rows must be read once in order");
         auto* out=static_cast<std::uint8_t*>(destination);
-        const auto row_bytes=std::size_t(s.display.w)*l.pixel_bytes;
-        const auto guard=std::size_t(s.channel_count)*(l.pixel_bytes/s.components);
+        const auto row_bytes=std::size_t(window.w)*l.pixel_bytes;
+        const auto guard=std::size_t(s.channel_count)*s.slot_bytes;
         for(;next_<last;++next_,out+=row_bytes) {
-            const int y=s.display.y+next_;
+            const int y=window.y+next_;
             if(l.copy_x>=l.copy_end_x || y<l.copy_y || y>=l.copy_end_y) {
                 std::memset(out,0,row_bytes);
                 continue;
@@ -274,7 +294,7 @@ public:
             const auto block=local_y/l.block_height;
             if(block!=cached_block_)load(block);
             const auto input_pixel=std::size_t(local_y%l.block_height)*l.strip_width+(l.copy_x-l.strip_x);
-            const auto left_bytes=std::size_t(l.copy_x-s.display.x)*l.pixel_bytes;
+            const auto left_bytes=std::size_t(l.copy_x-window.x)*l.pixel_bytes;
             const auto copy_bytes=std::size_t(l.copy_end_x-l.copy_x)*l.pixel_bytes;
             std::memset(out,0,left_bytes);
             std::memcpy(out+left_bytes,strip_.data()+guard+input_pixel*l.pixel_bytes,copy_bytes);
@@ -282,9 +302,44 @@ public:
         }
     }
     void finish() override {
-        if(next_!=selection_.display.h)throw FileFailure("decode_failed","incomplete OpenEXR display rows");
+        if(next_!=(selection_.rank_rows?selection_.data.h:selection_.display.h))
+            throw FileFailure("decode_failed",selection_.rank_rows?
+                "incomplete OpenEXR data-window rows":"incomplete OpenEXR display rows");
     }
 };
+
+std::optional<NativeReadPlan> probe_rows(const std::string& path,Selection selection) {
+    Context context;
+    if(context.open(path)!=EXR_ERR_SUCCESS)return {};
+    const auto header_bytes=context.ledger.used;
+    const auto layout=inspect(context.value,selection);
+    if(!layout)return {};
+    if(layout->retained_bytes) {
+        // Only metadata and the offset table are live in the probe.
+        context.ledger.limit=std::size_t(layout->codec_bytes);
+        AllocationScope scope(context.ledger);
+        if(exr_validate_chunk_table(context.value,selection.part)!=EXR_ERR_SUCCESS)return {};
+    }
+    auto retained=layout->retained_bytes;
+    auto codec=layout->codec_bytes;
+    if(selection.rank_rows) {
+        // Selection has already eagerly opened OIIO. Its OpenEXR 3.5
+        // scanline part holds headers and can keep an offset table. Pixel
+        // decode bypasses the plugin, so its scanline conversion and thread
+        // scratch never coexist with this decoder. Charge header copies,
+        // table, and fixed wrapper overhead separately from Core's ledger.
+        codec=checked_bytes_add(codec,checked_bytes_add(layout->table_bytes,
+            checked_bytes_add(checked_bytes_mul(header_bytes,8),bounded_mib)));
+        // One lane selection and map in the plan, and one each at reopen.
+        auto descriptors=checked_bytes_mul(selection.channels.capacity(),sizeof(selection.channels.front()));
+        for(const auto& lane:selection.channels)
+            descriptors=checked_bytes_add(descriptors,lane.first.capacity()+1);
+        retained=checked_bytes_add(retained,checked_bytes_mul(2,checked_bytes_add(descriptors,
+            checked_bytes_mul(layout->lanes.capacity(),sizeof(int)))));
+    }
+    return NativeReadPlan{layout->pixel_bytes,retained,codec,
+        [path,selection=std::move(selection),plan=*layout]{return std::make_unique<ExrRows>(path,selection,plan);}};
+}
 }
 
 bool preflight_exr_header(const std::string& path) {
@@ -306,10 +361,10 @@ std::optional<ExrRowProbe> probe_exr_rows(const std::string& path,const OIIO::Im
        spec.get_int_attribute("openexr:luminancechroma",0))return {};
     Selection selection{{spec.x,spec.y,spec.width,spec.height},
         {spec.full_x,spec.full_y,spec.full_width,spec.full_height},part,spec.nchannels,
-        spec.tile_width,spec.tile_height,int(channels.size()),EXR_PIXEL_HALF,{}};
+        spec.tile_width,spec.tile_height,false,0,{}};
     if(!selection.data.valid() || !selection.display.valid())return {};
     OIIO::TypeDesc format;
-    for(int i=0;i<selection.components;++i) {
+    for(std::size_t i=0;i<channels.size();++i) {
         const int c=channels[i];
         if(c<0 || c>=spec.nchannels || std::size_t(c)>=spec.channelnames.size() ||
            std::find(channels.begin(),channels.begin()+i,c)!=channels.begin()+i)return {};
@@ -317,23 +372,33 @@ std::optional<ExrRowProbe> probe_exr_rows(const std::string& path,const OIIO::Im
         if(native!=OIIO::TypeDesc::HALF && native!=OIIO::TypeDesc::FLOAT)return {};
         if(i && format!=native)return {};
         format=native;
-        selection.names[i]=spec.channelnames[c];
+        selection.channels.emplace_back(spec.channelnames[c],native==OIIO::TypeDesc::HALF?EXR_PIXEL_HALF:EXR_PIXEL_FLOAT);
     }
-    selection.sample=format==OIIO::TypeDesc::HALF?EXR_PIXEL_HALF:EXR_PIXEL_FLOAT;
-    Context context;
-    if(context.open(path)!=EXR_ERR_SUCCESS)return {};
-    const auto layout=inspect(context.value,selection);
-    if(!layout)return {};
-    if(layout->retained_bytes) {
-        // This reads offsets for the chosen part only. Leave recoverable
-        // tables to the reference decoder before bounded decode is admitted.
-        context.ledger.limit=std::size_t(layout->codec_bytes);
-        AllocationScope scope(context.ledger);
-        if(exr_validate_chunk_table(context.value,part)!=EXR_ERR_SUCCESS)return {};
+    selection.slot_bytes=unsigned(format.size());
+    auto rows=probe_rows(path,std::move(selection));
+    if(!rows)return {};
+    return ExrRowProbe{std::move(*rows),format,int(channels.size()),spec.get_int_attribute("oiio:UnassociatedAlpha",0)!=0};
+}
+
+std::optional<NativeReadPlan> probe_exr_rank_rows(const std::string& path,const OIIO::ImageSpec& spec,
+    const std::vector<int>& channels) {
+    if(spec.deep || spec.depth!=1 || spec.full_depth!=1 || spec.tile_width || spec.tile_height ||
+       spec.nchannels<2 || spec.nchannels>channel_limit || channels.empty() ||
+       channels.size()>std::size_t(spec.nchannels) || spec.channelnames.size()!=std::size_t(spec.nchannels) ||
+       spec.get_int_attribute("openexr:luminancechroma",0))return {};
+    Selection selection{{spec.x,spec.y,spec.width,spec.height},
+        {spec.full_x,spec.full_y,spec.full_width,spec.full_height},0,spec.nchannels,0,0,true,exr_rank_slot_bytes,{}};
+    if(!selection.data.valid() || !selection.display.valid())return {};
+    std::vector<bool> used(spec.nchannels);
+    selection.channels.reserve(channels.size());
+    for(int c:channels) {
+        if(c<0 || c>=spec.nchannels || used[c])return {};
+        const auto native=spec.channelformat(c);
+        if(native!=OIIO::TypeDesc::HALF && native!=OIIO::TypeDesc::FLOAT)return {};
+        used[c]=true;
+        selection.channels.emplace_back(spec.channelnames[c],native==OIIO::TypeDesc::HALF?EXR_PIXEL_HALF:EXR_PIXEL_FLOAT);
     }
-    return ExrRowProbe{{layout->pixel_bytes,layout->retained_bytes,layout->codec_bytes,
-        [path,selection,plan=*layout]{return std::make_unique<ExrRows>(path,selection,plan);}},
-        format,selection.components,spec.get_int_attribute("oiio:UnassociatedAlpha",0)!=0};
+    return probe_rows(path,std::move(selection));
 }
 
 void exr_rows_to_linear(const ExrRowProbe& probe,const OIIO::ColorProcessorHandle& processor,

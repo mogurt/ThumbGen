@@ -154,6 +154,18 @@ static Json spec_json(const OIIO::ImageSpec& s, int part) {
         {"display_window",{s.full_x,s.full_y,s.full_width,s.full_height}},
         {"colour_space",s.get_string_attribute("oiio:ColorSpace")}};
 }
+static void copy_preview_resolution(const OIIO::ImageSpec& source,OIIO::ImageSpec& preview) {
+    // Bounded Cryptomatte previews carry only resolution metadata from the
+    // source spec, which can also contain manifests and unrelated attributes.
+    for(const char* name:{"PixelAspectRatio","XResolution","YResolution"})
+        if(source.find_attribute(name))preview.attribute(name,source.get_float_attribute(name));
+    const auto unit=source.get_string_attribute("ResolutionUnit");
+    for(const char* name:{"none","in","inch","cm","m","meter"})
+        if(OIIO::Strutil::iequals(unit,name)) {
+            preview.attribute("ResolutionUnit",name);
+            break;
+        }
+}
 static const char* psd_compression_name(unsigned compression) {
     static constexpr const char* names[]={"raw","rle","zip","zip_prediction"};
     return names[compression];
@@ -819,6 +831,7 @@ Json Engine::convert(const Job& job) {
         const auto png=input_format=="png"?detail::plan_png_rows(source_path,*in,spec,decode_budget):detail::PngRowPlan{};
         const auto tiff=input_format=="tiff"?detail::plan_tiff_rows(source_path,spec,part,decode_budget):detail::TiffRowPlan{};
         std::optional<detail::ExrRowProbe> exr;
+        std::optional<detail::CryptoRowProbe> crypto_rows;
         const bool native_gray=chosen.candidate.kind=="grey" &&
             ((spec.nchannels==1 && spec.alpha_channel==-1 && channels==std::vector<int>({0,0,0})) ||
              (spec.nchannels==2 && spec.alpha_channel==1 && channels==std::vector<int>({0,0,0,1})));
@@ -856,11 +869,17 @@ Json Engine::convert(const Job& job) {
             }
         }
 #endif
-        if(!c2_active && !data && !deep && !impl_->control.reference_colour && job.options.preset=="balanced" &&
+        if(!c2_active && (!data || crypto) && !deep && !impl_->control.reference_colour && job.options.preset=="balanced" &&
            orientation>=1 && orientation<=8 && !job.outputs.empty() && job.outputs.size()<=2 &&
            spec.full_width<=65536 && spec.full_height<=65536) {
             const detail::NativeReadPlan* candidate=nullptr;
-            if(input_format=="openexr" && (large || shifted_window)) {
+            if(crypto) {
+                if(input_format=="openexr" && spec.width<=65536 && spec.height<=65536) {
+                    try {crypto_rows=detail::probe_crypto_rows(job.input,*crypto_layout,mapping.invalid,job.options.threads);}
+                    catch(...){verify_source();throw;}
+                    if(crypto_rows)candidate=&crypto_rows->read;
+                }
+            } else if(input_format=="openexr" && (large || shifted_window)) {
                 exr=detail::probe_exr_rows(job.input,spec,part,channels);
                 if(exr)candidate=&exr->read;
             } else if(!shifted_window && large) {
@@ -876,17 +895,22 @@ Json Engine::convert(const Job& job) {
                 for(const auto& output:job.outputs)
                     c2_sizes.push_back(detail::fit_preview(spec.full_width,spec.full_height,
                         transpose?output.height:output.width,transpose?output.width:output.height));
-                const auto components=unsigned(channels.size());
+                const auto components=crypto?4u:unsigned(channels.size());
                 if(detail::C2Resize::workspace_plan(spec.full_width,spec.full_height,components,
                        c2_sizes,c2_workspace_bytes,detail::bounded_sampler_limit) &&
                    detail::bounded_total(detail::bounded_read_memory(spec.full_width,spec.full_height,components,
                        candidate->pixel_bytes,candidate->retained_bytes,candidate->codec_bytes,cms_bytes,
-                       c2_workspace_bytes,c2_sizes))<=decode_budget) {
+                       c2_workspace_bytes,c2_sizes,crypto))<=decode_budget) {
                     bounded_source=candidate;
                     source_codec_bytes=candidate->codec_bytes;
                 }
             }
-            if(!bounded_source){exr.reset();c2_sizes.clear();}
+            if(!bounded_source){exr.reset();crypto_rows.reset();c2_sizes.clear();}
+            else if(crypto_rows) {
+                // The admitted adapter owns the decoder and its reservations.
+                in.reset();
+                verify_source();
+            }
         }
         const bool streaming=c2_active || bounded_source;
         const bool bounded_gray=bounded_source && native_gray;
@@ -1027,6 +1051,20 @@ Json Engine::convert(const Job& job) {
                 {"invalid_values",job.options.invalid_values},{"invalid_pixels",0},{"clipped_components",0}};
         }
         TG_EXR_TOCK(config_setup_tick,"exr_ocio_setup_ms");
+        auto report_data_metrics=[&](const detail::DataStats& statistics,std::size_t bytes,double decode_ms,double mapping_ms) {
+            r["decoded_mib"]=double(bytes)/1048576;
+            r["timings_ms"]["decode"]=decode_ms;r["timings_ms"]["visualization"]=mapping_ms;
+            r["visualization"]["invalid_pixels"]=statistics.invalid_pixels;
+            r["visualization"]["clipped_components"]=statistics.clipped_components;
+            if(statistics.invalid_pixels)r["warnings"].push_back("data visualization replaced "+std::to_string(statistics.invalid_pixels)+" invalid pixels using "+job.options.invalid_values);
+        };
+        auto report_invalid_data=[&](const detail::InvalidDataValues& error) {
+            if(in)in->close();
+            verify_source();
+            r["visualization"]["invalid_pixels"]=error.statistics.invalid_pixels;
+            r["visualization"]["clipped_components"]=error.statistics.clipped_components;
+            throw Failure("data_invalid_value",error.what());
+        };
         OIIO::ImageBuf working;
         detail::DataImage data_image;
         std::vector<int> order;
@@ -1061,9 +1099,9 @@ Json Engine::convert(const Job& job) {
             r["colour"]["icc"]["engine"]="skcms";r["colour"]["icc"]["peak_bytes"]=stats.peak;
         }
         if(streaming) {
-            stage="decode";
+            stage=crypto_rows?"visualization":"decode";
             order=channels;
-            const int components=int(channels.size());
+            const int components=crypto_rows?4:int(channels.size());
             double decode_ms=0,colour_ms=0;
             try {
                 detail::CmsStats stats;
@@ -1075,7 +1113,7 @@ Json Engine::convert(const Job& job) {
                         bounded_gray?detail::CmsModel::grey:detail::CmsModel::rgb,stats);
                 }
                 OIIO::ColorProcessorHandle processor;
-                if(!colour_plan.linear() && input_space!=working_space) {
+                if(!crypto_rows && !colour_plan.linear() && input_space!=working_space) {
                     processor=config->createColorProcessor(input_space,working_space);
                     if(!processor)throw Failure("colour_failed","failed to create the bounded colour processor");
                 }
@@ -1085,7 +1123,8 @@ Json Engine::convert(const Job& job) {
                 decode_ms+=ms(open_tick);
                 const auto pixel_bytes=bounded_source?bounded_source->pixel_bytes:spec.nchannels*colour_plan.sample_bytes;
                 const auto row_width=spec.full_width,row_height=spec.full_height;
-                detail::C2PngRows rows(row_width,row_height,components,pixel_bytes,
+                std::optional<detail::C2PngRows> rows;
+                if(!crypto_rows)rows.emplace(row_width,row_height,components,pixel_bytes,
                     [&](int first,int last,void* destination){
                         detail::output_fault("read",std::size_t(first));
                         auto start=Clock::now();
@@ -1120,6 +1159,14 @@ Json Engine::convert(const Job& job) {
                         }
                         colour_ms+=ms(start);
                     });
+                int crypto_next_row=0;
+                auto read_crypto_through=[&](int y,float* row) {
+                    while(crypto_next_row<=y) {
+                        detail::output_fault("read",std::size_t(crypto_next_row));
+                        native->read(crypto_next_row,crypto_next_row+1,row);
+                        ++crypto_next_row;
+                    }
+                };
                 std::exception_ptr source_error;
                 try {
                     if(impl_->observer)impl_->observer("c2_allocate",job);
@@ -1129,7 +1176,8 @@ Json Engine::convert(const Job& job) {
                     for(std::size_t i=0;i<c2_sizes.size();++i) {
                         const auto [w,h]=c2_sizes[i];
                         try {
-                            auto linear=fast_srgb?OIIO::ImageSpec(w,h,components,OIIO::TypeDesc::FLOAT):spec;
+                            auto linear=(fast_srgb || crypto_rows)?OIIO::ImageSpec(w,h,components,OIIO::TypeDesc::FLOAT):spec;
+                            if(crypto_rows)copy_preview_resolution(spec,linear);
                             linear.set_format(OIIO::TypeDesc::FLOAT);
                             linear.channelformats.clear();
                             linear.erase_attribute("ICCProfile");linear.attribute("oiio:UnassociatedAlpha",0);
@@ -1147,7 +1195,10 @@ Json Engine::convert(const Job& job) {
                     detail::C2Resize resize(row_width,row_height,components,c2_sizes,c2_workspace_bytes,&c2_output_errors);
                     detail::output_fault("invariant",0);
                     c2_resize_ms=resize.execute([&](int y,float* row){
-                        try {rows.get(y,row);}catch(...){source_error=std::current_exception();throw;}
+                        try {
+                            if(crypto_rows)read_crypto_through(y,row);
+                            else rows->get(y,row);
+                        }catch(...){source_error=std::current_exception();throw;}
                         detail::output_fault("resize_row",std::size_t(y));
                     },previews);
                 } catch(const detail::C2PlanLimit&) {throw;}
@@ -1164,7 +1215,11 @@ Json Engine::convert(const Job& job) {
                 }
                 // Always complete the source once. Decode and colour errors
                 // still take precedence over deferred output failures.
-                rows.finish();
+                if(rows)rows->finish();
+                else if(crypto_next_row<row_height) {
+                    std::vector<float> tail(std::size_t(row_width)*components);
+                    read_crypto_through(row_height-1,tail.data());
+                }
                 auto finish_tick=Clock::now();
                 if(native)native->finish();
                 if(in)in->close();
@@ -1173,11 +1228,16 @@ Json Engine::convert(const Job& job) {
                 if(stats.live)throw detail::CmsFailure("CMS allocation ledger did not return to zero");
                 if(use_icc && !integer_linear)r["colour"]["icc"]["peak_bytes"]=stats.peak;
                 if(jpeg)jpeg->read.open={};
-                r["decoded_mib"]=double(std::uint64_t(row_width)*row_height*pixel_bytes)/1048576;
-            }catch(const detail::CmsFailure& error){throw Failure("colour_input_unsupported",error.what());}
+                if(crypto_rows) {
+                    const auto& metrics=*crypto_rows->metrics;
+                    report_data_metrics(metrics.statistics,metrics.decoded_bytes,metrics.decode_ms,metrics.mapping_ms);
+                } else r["decoded_mib"]=double(std::uint64_t(row_width)*row_height*pixel_bytes)/1048576;
+            }catch(const detail::InvalidDataValues& error){report_invalid_data(error);}
+             catch(const detail::CmsFailure& error){throw Failure("colour_input_unsupported",error.what());}
+             catch(...){if(crypto_rows)verify_source();throw;}
             if(impl_->observer)impl_->observer("decoded",job);
             verify_source();
-            r["timings_ms"]["decode"]=decode_ms;r["timings_ms"]["input_colour"]=colour_ms;
+            if(!crypto_rows){r["timings_ms"]["decode"]=decode_ms;r["timings_ms"]["input_colour"]=colour_ms;}
         } else if(integer_linear) {
             stage="decode";tick=Clock::now();
             const std::size_t budget=job.options.max_decode_mib*1024ULL*1024ULL;
@@ -1242,14 +1302,9 @@ Json Engine::convert(const Job& job) {
                     crypto?detail::read_crypto_image(*in,*crypto_layout,mapping.invalid,job.options.max_decode_mib*1024ULL*1024ULL,job.options.threads):
                     detail::read_data_image(*in,spec,part,channels,mapping,job.options.max_decode_mib*1024ULL*1024ULL,job.options.threads);
                 working=std::move(data_image.image);order={0,1,2,3};
-                r["decoded_mib"]=double(data_image.decoded_bytes)/1048576;
-                r["timings_ms"]["decode"]=data_image.decode_ms;r["timings_ms"]["visualization"]=data_image.mapping_ms;
-                r["visualization"]["invalid_pixels"]=data_image.statistics.invalid_pixels;r["visualization"]["clipped_components"]=data_image.statistics.clipped_components;
-                if(data_image.statistics.invalid_pixels)r["warnings"].push_back("data visualization replaced "+std::to_string(data_image.statistics.invalid_pixels)+" invalid pixels using "+job.options.invalid_values);
+                report_data_metrics(data_image.statistics,data_image.decoded_bytes,data_image.decode_ms,data_image.mapping_ms);
             }catch(const detail::InvalidDataValues& error) {
-                in->close();verify_source();r["visualization"]["invalid_pixels"]=error.statistics.invalid_pixels;
-                r["visualization"]["clipped_components"]=error.statistics.clipped_components;
-                throw Failure("data_invalid_value",error.what());
+                report_invalid_data(error);
             }catch(...){in->close();verify_source();throw;}
             in->close();if(impl_->observer)impl_->observer("decoded",job);verify_source();
         } else if(deep) {
