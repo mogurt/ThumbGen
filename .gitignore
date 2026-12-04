@@ -26,3 +26,9 @@ CMakeUserPresets.json
 /scripts/linux/audit-sampled-id-validation.py
 /scripts/linux/collect-quantize-results.py
 /scripts/linux/run-resource-pressure.sh
+
+/site/node_modules/
+/site/dist/
+/site/src/
+/site/.vitepress/cache/
+/site/.vitepress/dist/
