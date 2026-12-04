@@ -101,7 +101,7 @@ class ProtocolTests(unittest.TestCase):
             {**valid_params, "clientInfo": {"name": "test-client"}},
             {**valid_params, "clientInfo": {"name": "test-client", "version": 5}},
             {**valid_params, "clientInfo": {"name": "test-client", "version": True}},
-            {**valid_params, "clientInfo": {"name": "test-client", "version": ""}},
+            {**valid_params, "clientInfo": {"name": "test-client", "version": None}},
         ):
             with self.subTest(params=params):
                 raw = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": params}).encode()
@@ -109,6 +109,11 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual(session.protocol_version, "2024-11-05")
         missing = b'{"jsonrpc":"2.0","id":9,"method":"initialize"}'
         self.assertEqual(_mcp._response(missing, session)["error"]["code"], -32602)
+
+    def test_initialize_accepts_empty_client_version(self):
+        raw = request("initialize", protocolVersion="2025-03-26", capabilities={},
+                      clientInfo={"name": "test-client", "version": ""})
+        self.assertEqual(_mcp._response(raw)["result"]["protocolVersion"], "2025-03-26")
 
     def test_jsonrpc_batch_filters_notifications_and_keeps_errors(self):
         notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
@@ -128,13 +133,28 @@ class ProtocolTests(unittest.TestCase):
         })
 
     def test_oversized_jsonrpc_batch_is_rejected_before_dispatch(self):
-        inspect_call = json.loads(request("tools/call", name="inspect_image", arguments={"path": "x.exr"}))
+        allowed = [
+            json.loads(request("tools/call", index, name="inspect_image", arguments={"path": "x.exr"}))
+            for index in range(_mcp.MAX_JSONRPC_BATCH_SIZE)
+        ]
+        notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        extra = {"jsonrpc": "2.0", "method": "ping", "id": "extra"}
         with patch.object(_mcp, "inspect", return_value={"ok": True}) as inspect:
-            oversized = [inspect_call] * (_mcp.MAX_JSONRPC_BATCH_SIZE + 1)
-            self.assertEqual(_mcp._response(json.dumps(oversized).encode())["error"]["code"], -32600)
+            oversized = [*allowed, notification, extra, False]
+            replies = _mcp._response(json.dumps(oversized).encode())
+            expected_ids = list(range(_mcp.MAX_JSONRPC_BATCH_SIZE)) + ["extra", None]
+            self.assertEqual([reply["id"] for reply in replies], expected_ids)
+            self.assertTrue(all(reply["error"]["code"] == -32600 for reply in replies))
             inspect.assert_not_called()
-            self.assertEqual(len(_mcp._response(json.dumps(oversized[:-1]).encode())), _mcp.MAX_JSONRPC_BATCH_SIZE)
+            self.assertEqual(len(_mcp._response(json.dumps(allowed).encode())), _mcp.MAX_JSONRPC_BATCH_SIZE)
             self.assertEqual(inspect.call_count, _mcp.MAX_JSONRPC_BATCH_SIZE)
+
+    def test_oversized_notification_only_batch_is_silent(self):
+        notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        frame = json.dumps([notification] * (_mcp.MAX_JSONRPC_BATCH_SIZE + 1)).encode()
+        stdout = io.BytesIO()
+        _mcp._serve(io.BytesIO(frame + b"\n"), stdout)
+        self.assertEqual(stdout.getvalue(), b"")
 
     def test_tools_list(self):
         tools = _mcp._response(request("tools/list"))["result"]["tools"]
@@ -476,12 +496,39 @@ class ToolTests(unittest.TestCase):
                 result = call("render_preview", path="test.exr", size=1024,
                               output_path=str(path), existing="skip")["result"]
             convert.assert_not_called()
-            self.assertEqual(inspect.call_args.args, (path,))
+            snapshot, = inspect.call_args.args
+            self.assertNotEqual(snapshot, path)
+            self.assertFalse(snapshot.parent.exists())
             self.assertTrue(path.exists())
         summary = first_text(result)
         self.assertEqual(len(result["content"]), 1)
         self.assertEqual(summary["width"], 1025)
         self.assertIn("1024 px edge limit", summary["warnings"][0])
+
+    def test_skip_inspects_private_snapshot_even_when_destination_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "existing.png"
+            write_png(path)
+            original = path.read_bytes()
+
+            def inspect(snapshot, *, timeout):
+                self.assertNotEqual(snapshot, path)
+                self.assertEqual(snapshot.suffix, path.suffix)
+                self.assertGreater(timeout, 0)
+                path.write_bytes(b"changed during inspection")
+                self.assertEqual(snapshot.read_bytes(), original)
+                return {"parts": [{"width": 8, "height": 8}]}
+
+            with patch.object(_mcp, "inspect", side_effect=inspect) as inspector:
+                result = call("render_preview", path="test.exr", output_path=str(path), existing="skip")["result"]
+            inspector.assert_called_once()
+            snapshot, = inspector.call_args.args
+            self.assertFalse(snapshot.parent.exists())
+            self.assertEqual(path.read_bytes(), b"changed during inspection")
+        summary = first_text(result)
+        self.assertEqual((summary["width"], summary["height"]), (8, 8))
+        self.assertEqual(result["content"][1]["mimeType"], "image/png")
+        self.assertEqual(base64.b64decode(result["content"][1]["data"], validate=True), original)
 
     def test_batch_defaults_partial_success_and_cleanup(self):
         def batch(manifest, **options):

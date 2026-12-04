@@ -318,7 +318,6 @@ def _skipped_preview(path: Path, options: JsonObject, budget: _InlineBudget, dea
         "status": "skipped", "reason": "output_exists", "warnings": [], "selected": None,
     }
     try:
-        observed = path.lstat()
         data = _preview_bytes(path, summary, budget)
     except FileNotFoundError:
         summary["warnings"].append("The existing output disappeared before it could be read")
@@ -327,14 +326,13 @@ def _skipped_preview(path: Path, options: JsonObject, budget: _InlineBudget, dea
         return _preview_result(summary, data, budget)
     if not _matches_format(data, format):
         return _tool_error("format_mismatch", f"The existing output is not a {format} image")
-    if not _same_image(path.lstat(), observed):
-        raise ThumbGenError("output_changed", "Existing output changed before inspection", None)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise subprocess.TimeoutExpired("thumbgen", options["timeout_seconds"])
-    part = inspect(path, timeout=remaining)["parts"][0]
-    if not _same_image(path.lstat(), observed):
-        raise ThumbGenError("output_changed", "Existing output changed during inspection", None)
+    with tempfile.TemporaryDirectory(prefix="thumbgen-existing-preview-") as temp:
+        snapshot = Path(temp) / f"preview{path.suffix}"
+        snapshot.write_bytes(data)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("thumbgen", options["timeout_seconds"])
+        part = inspect(snapshot, timeout=remaining)["parts"][0]
     width, height = part["width"], part["height"]
     summary.update(width=width, height=height)
     if max(width, height) > options["size"]:
@@ -520,8 +518,8 @@ class _Session:
             raise InvalidParams("capabilities must be an object")
         if not isinstance(client, dict) or not isinstance(client.get("name"), str) or not client["name"]:
             raise InvalidParams("clientInfo must be an object with a non-empty name")
-        if not isinstance(client.get("version"), str) or not client["version"]:
-            raise InvalidParams("clientInfo.version must be a non-empty string")
+        if not isinstance(client.get("version"), str):
+            raise InvalidParams("clientInfo.version must be a string")
         self.protocol_version = (
             version if version in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
         )
@@ -544,7 +542,14 @@ def _response(line: bytes, session: _Session | None = None) -> JsonObject | list
         if not payload:
             return _rpc_error(None, -32600, "Invalid Request")
         if len(payload) > MAX_JSONRPC_BATCH_SIZE:
-            return _rpc_error(None, -32600, f"Request batch exceeds {MAX_JSONRPC_BATCH_SIZE} entries")
+            message = f"Request batch exceeds {MAX_JSONRPC_BATCH_SIZE} entries"
+            errors = []
+            for item in payload:
+                if isinstance(item, dict) and "id" not in item:
+                    continue
+                request_id = item["id"] if isinstance(item, dict) else None
+                errors.append(_rpc_error(request_id if type(request_id) in (int, str) else None, -32600, message))
+            return errors or None
         replies = []
         for request in payload:
             reply = _dispatch(request, session, budget, in_batch=True)
