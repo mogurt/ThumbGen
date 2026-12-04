@@ -14,6 +14,7 @@
 | [Cryptomatte](cryptomatte.md) | 稳定配色的覆盖率总览 |
 | [Deep EXR](public-deep.md) | 展平、背景与输入限制 |
 | [批处理与脚本](protocol.md) | 任务清单、结果和退出码 |
+| [MCP 服务](mcp.md) | 在 MCP 客户端中查看本地图像信息和生成预览 |
 | [文件与重跑](files.md) | 已有文件和失败恢复 |
 | [取消任务](cancellation.md) | 中断与处理时限 |
 | [示例素材](public-assets.md) | 公开样本和许可 |

@@ -20,6 +20,12 @@ thumbgen batch --manifest jobs.json --json
 For a one-off run, use `uvx --from thumbgen-cli thumbgen inspect frame.exr --json`.
 The installed package also supports `python -m thumbgen_cli`.
 
+## MCP server
+
+Run `uvx --from thumbgen-cli thumbgen-mcp` or use the installed `thumbgen-mcp`
+command to inspect local images and render previews from an MCP client.
+See the [MCP setup guide](https://mogurt.github.io/ThumbGen/mcp).
+
 ## Python API
 
 ```python

@@ -14,6 +14,7 @@
 | [Cryptomatte](cryptomatte.md) | Stable-color coverage overviews |
 | [Deep EXR](public-deep.md) | Flattening, backgrounds and input limits |
 | [Batch processing](protocol.md) | Manifests, results and exit codes |
+| [MCP server](mcp.md) | Inspect local images and render previews from an MCP client |
 | [Files and reruns](files.md) | Existing files and recovery |
 | [Cancellation](cancellation.md) | Interruptions and timeouts |
 | [Sample images](public-assets.md) | Public samples and licenses |
