@@ -140,14 +140,48 @@ class ProtocolTests(unittest.TestCase):
         notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
         extra = {"jsonrpc": "2.0", "method": "ping", "id": "extra"}
         with patch.object(_mcp, "inspect", return_value={"ok": True}) as inspect:
-            oversized = [*allowed, notification, extra, False]
-            replies = _mcp._response(json.dumps(oversized).encode())
-            expected_ids = list(range(_mcp.MAX_JSONRPC_BATCH_SIZE)) + ["extra", None]
+            oversized = [*allowed, notification, extra, False, {}, {**notification, "params": True}]
+            stdout = io.BytesIO()
+            _mcp._serve(io.BytesIO(json.dumps(oversized).encode() + b"\n"), stdout)
+            replies = json.loads(stdout.getvalue())
+            expected_ids = list(range(_mcp.MAX_JSONRPC_BATCH_SIZE)) + ["extra", None, None, None]
             self.assertEqual([reply["id"] for reply in replies], expected_ids)
             self.assertTrue(all(reply["error"]["code"] == -32600 for reply in replies))
             inspect.assert_not_called()
             self.assertEqual(len(_mcp._response(json.dumps(allowed).encode())), _mcp.MAX_JSONRPC_BATCH_SIZE)
             self.assertEqual(inspect.call_count, _mcp.MAX_JSONRPC_BATCH_SIZE)
+
+    def test_large_oversized_batch_streams_bounded_chunks_and_preserves_ids(self):
+        class RecordingSink(io.BytesIO):
+            def __init__(self):
+                super().__init__()
+                self.write_sizes = []
+
+            def write(self, chunk):
+                self.write_sizes.append(len(chunk))
+                if len(chunk) > _mcp.MAX_REJECTION_CHUNK_BYTES:
+                    raise AssertionError(f"Oversized rejection write: {len(chunk)} bytes")
+                return super().write(chunk)
+
+        notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        long_id = '🖼\\"\n' * _mcp.MAX_REJECTION_CHUNK_BYTES
+        entries = [
+            json.loads(request("ping", long_id)), notification, json.loads(request("ping", 37)),
+            {}, {**notification, "params": False}, {"id": True}, *([0] * 24000),
+        ]
+        frame = json.dumps(entries, ensure_ascii=False).encode("utf-8") + b"\n"
+        self.assertLess(len(frame), _mcp.MAX_FRAME_BYTES)
+        stdout = RecordingSink()
+        with patch.object(_mcp, "_dispatch") as dispatch:
+            _mcp._serve(io.BytesIO(frame), stdout)
+        dispatch.assert_not_called()
+        self.assertGreater(len(stdout.write_sizes), 1)
+        line = stdout.getvalue().decode("utf-8")
+        self.assertTrue(line.endswith("\n"))
+        self.assertEqual(line.count("\n"), 1)
+        replies = json.loads(line)
+        self.assertEqual([reply["id"] for reply in replies], [long_id, 37] + [None] * 24003)
+        self.assertTrue(all(reply["jsonrpc"] == "2.0" and reply["error"]["code"] == -32600 for reply in replies))
 
     def test_oversized_notification_only_batch_is_silent(self):
         notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}

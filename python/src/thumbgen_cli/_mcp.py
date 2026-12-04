@@ -22,6 +22,7 @@ JsonObject = dict[str, Any]
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 MAX_FRAME_BYTES = 1024 * 1024
 MAX_JSONRPC_BATCH_SIZE = 16
+MAX_REJECTION_CHUNK_BYTES = 16 * 1024
 MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024
 NATIVE_CLEANUP_GRACE_SECONDS = 5
 MIME_TYPES = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp"}
@@ -530,7 +531,12 @@ class _Session:
         }
 
 
-def _response(line: bytes, session: _Session | None = None) -> JsonObject | list[JsonObject] | None:
+@dataclass
+class _RejectedBatch:
+    entries: list[Any]
+
+
+def _response(line: bytes, session: _Session | None = None) -> JsonObject | list[JsonObject] | _RejectedBatch | None:
     try:
         payload = json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
     except (ValueError, RecursionError):
@@ -542,14 +548,7 @@ def _response(line: bytes, session: _Session | None = None) -> JsonObject | list
         if not payload:
             return _rpc_error(None, -32600, "Invalid Request")
         if len(payload) > MAX_JSONRPC_BATCH_SIZE:
-            message = f"Request batch exceeds {MAX_JSONRPC_BATCH_SIZE} entries"
-            errors = []
-            for item in payload:
-                if isinstance(item, dict) and "id" not in item:
-                    continue
-                request_id = item["id"] if isinstance(item, dict) else None
-                errors.append(_rpc_error(request_id if type(request_id) in (int, str) else None, -32600, message))
-            return errors or None
+            return _RejectedBatch(payload)
         replies = []
         for request in payload:
             reply = _dispatch(request, session, budget, in_batch=True)
@@ -597,6 +596,51 @@ def _dispatch(
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
+def _write_rejected_batch(stdout: BinaryIO, batch: _RejectedBatch) -> None:
+    message = f"Request batch exceeds {MAX_JSONRPC_BATCH_SIZE} entries"
+    error = json.dumps({"code": -32600, "message": message}, separators=(",", ":")).encode("ascii")
+    prefix = b'{"jsonrpc":"2.0","id":'
+    suffix = b',"error":' + error + b"}"
+    uncorrelated = prefix + b"null" + suffix
+    buffer = bytearray()
+    # An ASCII JSON escape can use 12 bytes for a single Unicode code point.
+    id_slice = MAX_REJECTION_CHUNK_BYTES // 12
+
+    def append(chunk: bytes) -> None:
+        if len(buffer) + len(chunk) > MAX_REJECTION_CHUNK_BYTES:
+            stdout.write(buffer)
+            stdout.flush()
+            buffer.clear()
+        buffer.extend(chunk)
+
+    started = False
+    for item in batch.entries:
+        if (isinstance(item, dict) and "id" not in item and item.get("jsonrpc") == "2.0"
+                and isinstance(item.get("method"), str) and isinstance(item.get("params", {}), (dict, list))):
+            continue
+        append(b"," if started else b"[")
+        started = True
+        request_id = item.get("id") if isinstance(item, dict) else None
+        if isinstance(request_id, str):
+            append(prefix + b'"')
+            for offset in range(0, len(request_id), id_slice):
+                fragment = json.dumps(request_id[offset:offset + id_slice], ensure_ascii=True)
+                append(fragment[1:-1].encode("ascii"))
+            append(b'"' + suffix)
+        elif type(request_id) is int:
+            append(prefix)
+            digits = str(request_id)
+            for offset in range(0, len(digits), id_slice):
+                append(digits[offset:offset + id_slice].encode("ascii"))
+            append(suffix)
+        else:
+            append(uncorrelated)
+    if started:
+        append(b"]\n")
+        stdout.write(buffer)
+        stdout.flush()
+
+
 def _serve(stdin: BinaryIO, stdout: BinaryIO) -> None:
     session = _Session()
     while True:
@@ -611,7 +655,9 @@ def _serve(stdin: BinaryIO, stdout: BinaryIO) -> None:
             response = _rpc_error(None, -32600, "Request frame exceeds maximum size")
         else:
             response = _response(line, session)
-        if response is not None:
+        if isinstance(response, _RejectedBatch):
+            _write_rejected_batch(stdout, response)
+        elif response is not None:
             stdout.write((json.dumps(response, separators=(",", ":")) + "\n").encode("utf-8"))
             stdout.flush()
 
