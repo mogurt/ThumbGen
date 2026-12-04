@@ -124,6 +124,7 @@ def convert(
     existing: Optional[str] = None,
     channels: Optional[str] = None,
     part: Optional[int] = None,
+    part_name: Optional[str] = None,
     visualize: Optional[str] = None,
     data_range: Optional[Union[str, tuple[float, float]]] = None,
     deep_mode: Optional[str] = None,
@@ -143,7 +144,7 @@ def convert(
     options = {
         "output": output, "output-dir": output_dir, "format": format,
         "quality": quality, "background": background, "existing": existing,
-        "channels": channels, "part": part, "visualize": visualize,
+        "channels": channels, "part": part, "part-name": part_name, "visualize": visualize,
         "data-range": data_range, "deep-mode": deep_mode, "ocio-config": ocio_config,
         "input-space": input_space, "display": display, "view": view,
         "preset": preset, "threads": threads,

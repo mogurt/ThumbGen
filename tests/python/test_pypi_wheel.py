@@ -62,6 +62,16 @@ def assert_record(test, wheel):
         test.assertEqual((digest, size), ("sha256=" + expected, str(len(contents))), name)
 
 
+def assert_entry_points(test, wheel, version):
+    entry_points = f"thumbgen_cli-{version}.dist-info/entry_points.txt"
+    test.assertEqual(
+        wheel.read(entry_points),
+        b"[console_scripts]\nthumbgen = thumbgen_cli._cli:main\nthumbgen-mcp = thumbgen_cli._mcp:main\n",
+    )
+    test.assertIn("thumbgen_cli/_mcp.py", wheel.namelist())
+    test.assertIn("thumbgen_cli/mcp.py", wheel.namelist())
+
+
 class SyntheticWheels(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -133,8 +143,7 @@ class SyntheticWheels(unittest.TestCase):
                 self.assertIsNone(metadata["Requires-Dist"])
                 self.assertEqual(metadata["Description-Content-Type"], "text/markdown")
                 self.assertEqual(metadata.get_payload(), (SOURCE / "README.md").read_text(encoding="utf-8"))
-                self.assertEqual(wheel.read(dist_info + "entry_points.txt"),
-                                 b"[console_scripts]\nthumbgen = thumbgen_cli._cli:main\n")
+                assert_entry_points(self, wheel, "1.2.3")
                 wheel_info = BytesParser(policy=policy.default).parsebytes(wheel.read(dist_info + "WHEEL"))
                 self.assertEqual(wheel_info["Root-Is-Purelib"], "false")
                 platforms = ("win_amd64",) if path == windows else builder.LINUX_TAGS
@@ -180,17 +189,27 @@ class SyntheticWheels(unittest.TestCase):
             self.build()
 
 
-@unittest.skipUnless(ARCHIVE_DIR, "Set THUMBGEN_RELEASE_ARCHIVE_DIR to the v0.1.8 release assets")
+@unittest.skipUnless(ARCHIVE_DIR, "Set THUMBGEN_RELEASE_ARCHIVE_DIR to the release assets")
 class RealReleaseWheels(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         archive_dir = Path(ARCHIVE_DIR)
-        cls.linux_tar = archive_dir / "thumbgen-0.1.8-linux-x86_64-glibc217.tar.gz"
+        cls.version = os.environ.get("THUMBGEN_RELEASE_VERSION", "").removeprefix("v")
+        if not cls.version:
+            cls.version = next(
+                (version for version in ("0.1.9", "0.1.8")
+                 if (archive_dir / f"thumbgen-{version}-windows-x64.zip").is_file()
+                 and (archive_dir / f"thumbgen-{version}-linux-x86_64-glibc217.tar.gz").is_file()),
+                "",
+            )
+        if not cls.version:
+            raise ValueError(f"No v0.1.8 or v0.1.9 archive pair in {archive_dir}")
+        cls.linux_tar = archive_dir / f"thumbgen-{cls.version}-linux-x86_64-glibc217.tar.gz"
         temporary = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temporary.cleanup)
         cls.directory = Path(temporary.name)
         cls.windows, cls.linux = builder.build_wheels(
-            "v0.1.8", archive_dir / "thumbgen-0.1.8-windows-x64.zip",
+            f"v{cls.version}", archive_dir / f"thumbgen-{cls.version}-windows-x64.zip",
             cls.linux_tar, archive_dir / "SHA256SUMS", cls.directory,
         )
 
@@ -209,14 +228,16 @@ class RealReleaseWheels(unittest.TestCase):
         wheel = self.windows if windows else self.linux
         subprocess.run([str(python), "-m", "pip", "install", "--no-index", "--no-deps", str(wheel)],
                        check=True, timeout=120, env=env, cwd=self.directory)
-        subprocess.run([str(python), str(SMOKE), "--version", "0.1.8"],
+        subprocess.run([str(python), str(SMOKE), "--version", self.version],
                        check=True, timeout=120, env=env, cwd=self.directory)
 
     def test_real_release_record_and_dependency_closure(self):
         with zipfile.ZipFile(self.windows) as windows:
             assert_record(self, windows)
+            assert_entry_points(self, windows, self.version)
         with zipfile.ZipFile(self.linux) as linux, tarfile.open(self.linux_tar, "r:gz") as original:
             assert_record(self, linux)
+            assert_entry_points(self, linux, self.version)
             names = set(linux.namelist())
             libs = {name for name in names if name.startswith(RUNTIME + "lib/")}
             expected = set()
