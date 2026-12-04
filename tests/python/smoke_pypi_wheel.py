@@ -1,0 +1,98 @@
+"""Exercise a wheel installed into a clean virtual environment."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+
+def write_png(path: Path) -> None:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0)
+    pixels = (b"\x00" + b"\x48\x80\xb0" * 8) * 8
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""),
+    )
+
+
+def smoke(expected_version: str) -> None:
+    import thumbgen_cli as thumbgen
+
+    launcher = Path(sys.executable).with_name("thumbgen.exe" if os.name == "nt" else "thumbgen")
+
+    def cli(*args: str) -> dict:
+        return json.loads(subprocess.check_output([*args, "--json"], encoding="utf-8", timeout=30))
+
+    assert cli(str(launcher), "--version")["version"] == expected_version
+    assert cli(str(launcher), "capabilities")["version"] == expected_version
+    assert cli(sys.executable, "-m", "thumbgen_cli", "--version")["version"] == expected_version
+    assert cli(str(thumbgen.binary_path()), "--version")["version"] == expected_version
+    assert thumbgen.version()["version"] == thumbgen.__version__ == expected_version
+    assert thumbgen.capabilities()["version"] == expected_version
+
+    with tempfile.TemporaryDirectory(prefix="thumbgen smoke ") as temp:
+        directory = Path(temp)
+        source = directory / "source.png"
+        write_png(source)
+        assert thumbgen.inspect(source, timeout=30)["ok"]
+        converted = directory / "converted.png"
+        result = thumbgen.convert(source, output=converted, sizes=[(4, 4)], timeout=30)
+        assert result["status"] == "success" and converted.is_file(), result
+        assert struct.unpack_from(">II", converted.read_bytes(), 16) == (4, 4)
+
+        manifest = {
+            "schema_version": 1,
+            "jobs": [{
+                "id": "smoke", "input": source.name,
+                "outputs": [{"path": "batch.png", "size": [4, 4]}],
+            }],
+        }
+        path = directory / "jobs.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        events = []
+        batch = thumbgen.batch(path, jobs=1, threads=1, memory_limit_mb=2048,
+                               task_timeout_ms=10000, on_event=events.append, timeout=30)
+        assert batch["returncode"] == 0 and batch["summary"]["success"] == 1, batch
+        assert batch["results"][0]["id"] == "smoke" and (directory / "batch.png").is_file()
+        assert events == [*batch["results"], batch["summary"]]
+
+        previous_directory = Path.cwd()
+        try:
+            os.chdir(directory)
+            manifest["jobs"][0]["outputs"][0]["path"] = "dict-batch.png"
+            batch = thumbgen.batch(manifest, timeout=30)
+            assert batch["summary"]["success"] == 1 and Path("dict-batch.png").is_file(), batch
+        finally:
+            os.chdir(previous_directory)
+
+        result = thumbgen.convert(source, output=converted, check=False, timeout=30)
+        assert result["status"] == "failed", result
+        try:
+            thumbgen.convert(source, output=converted, timeout=30)
+        except thumbgen.ThumbGenError as error:
+            assert error.returncode == 4 and error.code == "output_exists", vars(error)
+        else:
+            raise AssertionError("Expected output_exists")
+        assert thumbgen.batch(path, check=False, timeout=30)["returncode"] == 4
+        try:
+            thumbgen.batch(path, timeout=30)
+        except thumbgen.ThumbGenError as error:
+            assert error.returncode == 4 and error.code == "output_exists", vars(error)
+        else:
+            raise AssertionError("Expected batch output_exists")
+
+    print(f"ThumbGen {expected_version} installed wheel smoke test passed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", required=True)
+    smoke(parser.parse_args().version)

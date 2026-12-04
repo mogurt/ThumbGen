@@ -1,0 +1,33 @@
+# Release metadata for build_wheels.py, which supplies the verified archive version.
+[project]
+name = "thumbgen-cli"
+description = "Fast VFX thumbnail generation and image inspection with ThumbGen"
+dynamic = ["version"]
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+license = {text = "Apache-2.0"}
+keywords = ["openexr", "exr", "opencolorio", "ocio", "aces", "cryptomatte", "openimageio", "vfx", "thumbnail", "hdr", "psd"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: C++",
+    "Topic :: Multimedia :: Graphics :: Graphics Conversion",
+]
+
+[project.urls]
+Homepage = "https://mogurt.github.io/ThumbGen/"
+Repository = "https://github.com/mogurt/ThumbGen"
+Documentation = "https://mogurt.github.io/ThumbGen/"
+Issues = "https://github.com/mogurt/ThumbGen/issues"
+
+[project.scripts]
+thumbgen = "thumbgen_cli._cli:main"

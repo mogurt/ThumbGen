@@ -32,3 +32,7 @@ CMakeUserPresets.json
 /site/src/
 /site/.vitepress/cache/
 /site/.vitepress/dist/
+/python/dist/
+/python/build/
+/python/*.egg-info/
+/python/src/*.egg-info/
