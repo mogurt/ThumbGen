@@ -116,7 +116,9 @@ const max = computed(() =>
             >{{ t("Quick start", "快速开始") }} →</a
           >
         </div>
-        <p class="platform">Windows x64<br />Linux x86_64 · glibc ≥ 2.17</p>
+        <p class="platform">
+          pip install thumbgen-cli<br />Windows x64 · Linux x86_64 · glibc ≥ 2.17
+        </p>
       </header>
       <Inspector :zh="zh" />
     </div>

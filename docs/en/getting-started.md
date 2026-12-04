@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [简体中文](../getting-started.md)
 
-Extract the complete ThumbGen folder, keeping its shared libraries alongside the program. Add the program directory to PATH, or invoke the executable by its full path. Python is not required to run ThumbGen.
+Install via `pip install thumbgen-cli`, or extract the complete standalone ThumbGen folder (keeping its shared libraries alongside the program) and add `ThumbGen/bin` to PATH. Python is not required to run the standalone binary. See [installation](installation.md).
 
 ## Make your first preview
 

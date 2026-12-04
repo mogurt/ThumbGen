@@ -2,6 +2,27 @@
 
 [Documentation](README.md) · [简体中文](../installation.md)
 
+ThumbGen ships as a standalone archive (no Python required at runtime) and as a prebuilt [PyPI wheel](https://pypi.org/project/thumbgen-cli/) (`thumbgen-cli`) for Windows x64 and Linux x86_64 (`glibc >= 2.17`).
+
+## Install via pip or uv (Python environments)
+
+If your workstation or pipeline environment already uses Python 3.9+, install the bundled binary and Python wrapper with zero extra runtime dependencies:
+
+```sh
+pip install thumbgen-cli
+thumbgen --version --json
+```
+
+For one-off execution without modifying your environment:
+
+```sh
+uvx --from thumbgen-cli thumbgen capabilities --json
+```
+
+Installed environments can also call `import thumbgen_cli` (`convert`, `inspect`, `batch`, `capabilities`, `binary_path`) directly from Python scripts.
+
+## Standalone archive (no Python required)
+
 Use the complete ThumbGen folder for your platform. Keep the supplied DLLs on Windows; preserve the bin/lib layout and executable permissions on Linux. Do not copy only the executable.
 
 Download the matching `thumbgen-0.1.8-*.zip` or `.tar.gz` and check the accompanying `SHA256SUMS`. Both archives contain one fixed `ThumbGen/` directory, with `bin/`, `share/`, `licenses/` and, on Linux, `lib/` immediately underneath. The directory name is the same on both platforms and across versions, so you can use it directly after extraction.

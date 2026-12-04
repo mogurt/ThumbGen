@@ -3,6 +3,7 @@
 [English](README.md) · [下载发行版](https://github.com/mogurt/ThumbGen/releases/latest) · [文档目录](docs/README.md) · [CLI 参考](docs/cli.md)
 
 [![Release](https://img.shields.io/github/v/release/mogurt/ThumbGen?label=release)](https://github.com/mogurt/ThumbGen/releases/latest)
+[![PyPI](https://img.shields.io/pypi/v/thumbgen-cli?label=pypi)](https://pypi.org/project/thumbgen-cli/)
 [![Windows](https://github.com/mogurt/ThumbGen/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/mogurt/ThumbGen/actions/workflows/windows.yml)
 [![Linux](https://github.com/mogurt/ThumbGen/actions/workflows/linux.yml/badge.svg?branch=main)](https://github.com/mogurt/ThumbGen/actions/workflows/linux.yml)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20glibc%202.17%2B-475569)
@@ -12,7 +13,7 @@
 
 ThumbGen 是面向影视视效（VFX）、动画与游戏制作管线的独立命令行缩略图生成工具，基于 C++17、OpenImageIO（OIIO）与 OpenColorIO（OCIO）构建。单次解码即可输出多个预览尺寸，在受控内存预算下并行批处理大批序列帧，运行时不需要 Python。
 
-**开箱即用的免编译独立运行包**：提供 Windows x64 与 Linux x86_64（`glibc >= 2.17`，兼容 CentOS 7.9、Rocky Linux 8/9 及主流发行版）预编译压缩包，已随附完整 OIIO / OCIO 动态库闭包，无需配置编译环境，解压即可直接运行。[下载最新版本 →](https://github.com/mogurt/ThumbGen/releases/latest)
+**开箱即用的免编译独立运行包**：提供 Windows x64 与 Linux x86_64（`glibc >= 2.17`，兼容 CentOS 7.9、Rocky Linux 8/9 及主流发行版）预编译包，已随附完整 OIIO / OCIO 动态库闭包，无需配置编译环境。可直接从 [Releases](https://github.com/mogurt/ThumbGen/releases/latest) 下载独立压缩包，或通过 `pip install thumbgen-cli` 一键安装。
 
 ## 适用场景
 
@@ -74,9 +75,10 @@ PNG、JPEG、TIFF、WebP、TGA、BMP、Radiance HDR、DPX 及受支持的 PSD �
 
 ## 快速开始
 
-从 [GitHub Releases](https://github.com/mogurt/ThumbGen/releases/latest) 下载对应平台的压缩包并完整解压 `ThumbGen` 目录（请保留目录内的动态库）。将 `ThumbGen/bin` 加入 `PATH`，或直接用可执行文件的完整路径运行。[安装说明 →](docs/installation.md)
+在已有 Python 的环境中可直接从 [PyPI](https://pypi.org/project/thumbgen-cli/) 安装预编译包（`pip install thumbgen-cli`）；在无 Python 环境部署时，从 [GitHub Releases](https://github.com/mogurt/ThumbGen/releases/latest) 下载对应平台压缩包并完整解压 `ThumbGen` 目录即可（请保留目录内的动态库）。[安装说明 →](docs/installation.md)
 
 ```sh
+pip install thumbgen-cli
 thumbgen convert frame.exr --output preview.jpg --size 960
 thumbgen convert frame.exr --output-dir previews --size 425x260 --size 960x960
 thumbgen convert frame.exr --output preview.png --background transparent

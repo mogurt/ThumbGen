@@ -2,7 +2,7 @@
 
 [文档目录](README.md) · [English](en/getting-started.md)
 
-将完整的 ThumbGen 程序目录解压到电脑上，保留随附的动态库。把程序目录加入 PATH 后，就可以在终端运行 `thumbgen`；也可以直接使用程序的完整路径。运行时不需要 Python。
+可通过 `pip install thumbgen-cli` 直接安装，或解压完整的独立 ThumbGen 程序目录（保留随附动态库）并将 `ThumbGen/bin` 加入 PATH。独立程序包运行时不需要 Python，详见[安装说明](installation.md)。
 
 ## 生成第一张预览
 

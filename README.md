@@ -3,6 +3,7 @@
 [简体中文](README.zh-CN.md) · [Releases](https://github.com/mogurt/ThumbGen/releases/latest) · [Documentation](docs/en/README.md) · [CLI reference](docs/en/cli.md)
 
 [![Release](https://img.shields.io/github/v/release/mogurt/ThumbGen?label=release)](https://github.com/mogurt/ThumbGen/releases/latest)
+[![PyPI](https://img.shields.io/pypi/v/thumbgen-cli?label=pypi)](https://pypi.org/project/thumbgen-cli/)
 [![Windows](https://github.com/mogurt/ThumbGen/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/mogurt/ThumbGen/actions/workflows/windows.yml)
 [![Linux](https://github.com/mogurt/ThumbGen/actions/workflows/linux.yml/badge.svg?branch=main)](https://github.com/mogurt/ThumbGen/actions/workflows/linux.yml)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20glibc%202.17%2B-475569)
@@ -12,7 +13,7 @@
 
 ThumbGen is a fast, standalone OpenEXR and image thumbnail generator built on OpenImageIO (OIIO) and OpenColorIO (OCIO) for VFX, animation and game production pipelines. Decode once for multiple preview sizes, process large frame batches in parallel under bounded memory, and run without Python.
 
-**Ready-to-run prebuilt binaries** for Windows x64 and Linux x86_64 (`glibc >= 2.17`, compatible with CentOS 7.9, Rocky Linux 8/9 and modern distros) ship with all required OIIO/OCIO shared libraries bundled—no compiler or dependency build needed. [Download latest release →](https://github.com/mogurt/ThumbGen/releases/latest)
+**Ready-to-run prebuilt binaries** for Windows x64 and Linux x86_64 (`glibc >= 2.17`, compatible with CentOS 7.9, Rocky Linux 8/9 and modern distros) ship with all required OIIO/OCIO shared libraries bundled—no compiler or dependency build needed. Grab a standalone archive from [Releases](https://github.com/mogurt/ThumbGen/releases/latest) or install via `pip install thumbgen-cli`.
 
 ## Where it fits
 
@@ -74,9 +75,10 @@ Read OpenEXR (scanline, tiled, multipart and supported Deep), PNG, JPEG, TIFF, W
 
 ## Quick start
 
-Download the archive for your platform from [GitHub Releases](https://github.com/mogurt/ThumbGen/releases/latest) and extract the complete `ThumbGen` folder (keep `bin/` and bundled shared libraries together). Add `ThumbGen/bin` to `PATH` or invoke the executable directly. [Installation guide →](docs/en/installation.md)
+Install the prebuilt binary wheel from [PyPI](https://pypi.org/project/thumbgen-cli/) (`pip install thumbgen-cli`), or download the standalone archive for your platform from [GitHub Releases](https://github.com/mogurt/ThumbGen/releases/latest) when deploying without Python (extract the complete `ThumbGen` folder and keep `bin/` with its bundled shared libraries). [Installation guide →](docs/en/installation.md)
 
 ```sh
+pip install thumbgen-cli
 thumbgen convert frame.exr --output preview.jpg --size 960
 thumbgen convert frame.exr --output-dir previews --size 425x260 --size 960x960
 thumbgen convert frame.exr --output preview.png --background transparent

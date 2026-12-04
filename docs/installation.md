@@ -2,6 +2,27 @@
 
 [文档目录](README.md) · [English](en/installation.md)
 
+ThumbGen 同时提供免 Python 运行时的独立压缩包，以及面向 Windows x64 与 Linux x86_64（`glibc >= 2.17`）的预编译 [PyPI 安装包](https://pypi.org/project/thumbgen-cli/)（`thumbgen-cli`）。
+
+## 通过 pip 或 uv 安装（已有 Python 环境）
+
+如果工作站或管线环境已安装 Python 3.9+，可直接安装内置原生程序与动态库的零依赖 Wheel 包：
+
+```sh
+pip install thumbgen-cli
+thumbgen --version --json
+```
+
+也可以不安装进当前环境、单次直接运行：
+
+```sh
+uvx --from thumbgen-cli thumbgen capabilities --json
+```
+
+安装后除直接使用 `thumbgen` 命令外，还可在 Python 脚本中 `import thumbgen_cli` 调用 `convert`、`inspect`、`batch`、`capabilities` 等封装接口。
+
+## 独立压缩包部署（无需 Python 环境）
+
 使用适合平台的完整 ThumbGen 程序目录。Windows 需要保留随附 DLL；Linux 需要保留 bin/lib 相对位置和执行权限。不要只复制单个可执行文件。
 
 下载匹配平台的 `thumbgen-0.1.8-*.zip` 或 `.tar.gz`，先核对随附的 `SHA256SUMS`。两个压缩包都只有固定的 `ThumbGen/` 外层目录，里面直接是 `bin/`、`share/`、`licenses/`，Linux 另有 `lib/`；目录名不含版本或平台，无需解压后改名或移动。
