@@ -46,7 +46,7 @@ def smoke_mcp(source: Path, expected_version: str) -> None:
                     arguments={"path": str(source), "size": 64, "format": "png"}),
             message("tools/call", 5, name="render_batch_previews",
                     arguments={"inputs": [str(source), str(source.with_name("missing.png"))],
-                               "size": 64, "format": "png"}),
+                               "size": 64, "format": "png", "max_decode_mib": 64}),
             message("tools/call", 6, name="render_preview",
                     arguments={"path": str(source), "output_path": str(saved)}),
             message("tools/call", 7, name="render_preview",

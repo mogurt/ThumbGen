@@ -48,9 +48,11 @@ For a pip installation, set `"command": "thumbgen-mcp"` and `"args": []`. If the
 | `render_preview` | Summary JSON and an inline image for one `path` | PNG, 768 px longest edge, balanced preset, two threads, 30 s timeout. Size 64–1024 px, timeout 1–60 s |
 | `render_batch_previews` | Counts and per-input results, with a label and inline image for each success unless `include_images` is false | 1–16 `inputs`. JPEG quality 85, 384 px longest edge, fast preset, two workers, 60 s timeout. Size 64–512 px, workers 1–4, timeout 1–120 s |
 
-Both preview tools support PNG, JPEG and WebP, plus channel or part selection, [data visualization](data-preview.md), [Deep EXR flattening](public-deep.md) and [OCIO color options](color-cms.md). Use either `part` or `part_name`, and supply `display` and `view` together. Both tools default to a 512 MiB decoded-source buffer limit and accept `max_decode_mib` from 1 to 2048. The batch scheduler uses twice that limit, capped at 4096 MiB, for its memory budget.
+Both preview tools support PNG, JPEG and WebP, plus channel or part selection, [data visualization](data-preview.md), [Deep EXR flattening](public-deep.md) and [OCIO color options](color-cms.md). Use either `part` or `part_name`, and supply `display` and `view` together. Both tools default to a 512 MiB decoded-source buffer limit and accept `max_decode_mib` from 1 to 2048. The batch scheduler adds twice the decode limit to its fixed reserve, with a 4096 MiB cap on the total. The fixed reserve includes 128 MiB for the controller and 128 MiB plus 8 MiB per assigned thread for each active worker.
 
-ThumbGen cleans up temporary previews after reading them. To keep a single preview, set `output_path` with an extension matching `format`. An existing file produces an error by default. Set `existing` to `"replace"` to overwrite the file or `"skip"` to keep and return the existing image. The summary reports a skip when it returns the existing image.
+ThumbGen cleans up temporary previews after reading them. To keep a single preview, set `output_path` with an extension matching `format`. An existing file produces an error by default. Set `existing` to `"replace"` to overwrite the file or `"skip"` to keep it. A skipped image is returned inline when it fits the requested longest edge and the 8 MiB byte limit. The summary reports skipped files and any size-related omissions. Single previews allow up to five extra seconds for native cleanup after the configured timeout.
+
+Batch results include up to 8 MiB of image data in total before Base64 encoding. Images are considered in input order, and the per-input summary reports any image omitted for exceeding the remaining budget.
 
 ## Local privacy
 

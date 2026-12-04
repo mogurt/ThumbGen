@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 import json
 import math
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,7 +19,10 @@ from typing import Any, BinaryIO
 from . import ThumbGenError, __version__, batch, convert, inspect
 
 JsonObject = dict[str, Any]
-PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26")
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+MAX_FRAME_BYTES = 1024 * 1024
+MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024
+NATIVE_CLEANUP_GRACE_SECONDS = 5
 MIME_TYPES = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp"}
 
 
@@ -32,7 +38,9 @@ PATH = _field("string", "Path to a local source image.", minLength=1)
 PREVIEW_OPTIONS = {
     "background": _choice("Alpha compositing background.", "black", "white", "transparent"),
     "channels": _field("string", "Channel selection passed to ThumbGen."),
-    "part": _field("integer", "Zero-based image part index. Use either part or part_name.", minimum=0),
+    "part": _field(
+        "integer", "Zero-based image part index. Use either part or part_name.", minimum=0, maximum=2147483647,
+    ),
     "part_name": _field("string", "Image part name. Use either part or part_name.", minLength=1),
     "visualize": _choice(
         "How to visualize the selected channels.", "auto", "colour", "depth", "normal",
@@ -44,7 +52,7 @@ PREVIEW_OPTIONS = {
     ),
     "deep_mode": _choice("Deep image handling.", "reject", "flatten"),
     "ocio_config": _field("string", "Local OpenColorIO configuration path or ocio:// URI."),
-    "input_space": _field("string", "Override the source color space."),
+    "input_space": _field("string", "Override the source color space.", minLength=1),
     "display": _field("string", "OCIO display. Provide view as well."),
     "view": _field("string", "OCIO view. Provide display as well."),
     "max_decode_mib": _field(
@@ -189,6 +197,21 @@ def _image(data: bytes, format: str) -> JsonObject:
     return {"type": "image", "mimeType": MIME_TYPES[format], "data": base64.b64encode(data).decode("ascii")}
 
 
+def _read_inline_image(path: Path, remaining_bytes: int) -> tuple[int, bytes | None]:
+    with path.open("rb", buffering=0) as image:
+        before = os.fstat(image.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ThumbGenError("invalid_output", "Preview output must be a regular file", None)
+        if before.st_size > remaining_bytes:
+            return before.st_size, None
+        data = image.read(before.st_size)
+        after = os.fstat(image.fileno())
+        if (after.st_size != len(data) or after.st_size != before.st_size
+                or after.st_mtime_ns != before.st_mtime_ns):
+            raise ThumbGenError("output_changed", "Preview output changed while being read", None)
+        return len(data), data
+
+
 def _tool_error(code: str, message: str) -> JsonObject:
     return {"content": [_text({"error": {"code": code, "message": message}})], "isError": True}
 
@@ -202,7 +225,9 @@ def _render_to(path: Path, options: JsonObject, *, saved: bool) -> JsonObject:
     source = options["path"]
     format = options["format"]
     timeout = options["timeout_seconds"]
-    deadline = time.monotonic() + timeout
+    process_timeout = timeout + NATIVE_CLEANUP_GRACE_SECONDS
+    deadline = time.monotonic() + process_timeout
+    native_timeout_ms = str(int(timeout * 1000))
     specific = {
         key: options[key] for key in (
             "quality", "background", "channels", "part", "part_name", "visualize", "deep_mode",
@@ -210,30 +235,52 @@ def _render_to(path: Path, options: JsonObject, *, saved: bool) -> JsonObject:
         ) if key in options
     }
     result = convert(
-        source, output=path, sizes=[options["size"]], format=format, threads=2, timeout=timeout,
+        source, output=path, sizes=[options["size"]], format=format, threads=2, timeout=process_timeout,
         existing=options.get("existing", "error"),
         data_range=tuple(options["data_range"]) if "data_range" in options else None,
-        extra_args=["--max-decode-mib", str(options["max_decode_mib"])], **specific,
+        extra_args=[
+            "--max-decode-mib", str(options["max_decode_mib"]),
+            "--startup-timeout-ms", native_timeout_ms, "--task-timeout-ms", native_timeout_ms,
+        ],
+        **specific,
     )
     output = result["outputs"][0]
     summary = {
         "source_path": source, "format": format, "status": output["status"],
-        "warnings": result.get("warnings", []),
+        "warnings": list(result.get("warnings", [])),
         "selected": result.get("selection", {}).get("chosen"),
     }
     if saved:
         summary["output_path"] = str(path)
-    if output["status"] == "skipped":
+    skipped = output["status"] == "skipped"
+    if skipped:
         summary["reason"] = output.get("reason", "output_exists")
         summary["selected"] = None
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired("thumbgen", timeout)
-        output = inspect(path, timeout=remaining)["parts"][0]
-    data = path.read_bytes()
-    if summary["status"] == "skipped" and not _matches_format(data, format):
-        return _tool_error("format_mismatch", f"The existing output is not a {format} image")
-    summary.update(width=output["width"], height=output["height"], byte_size=len(data))
+    else:
+        summary.update(width=output["width"], height=output["height"])
+    summary["byte_size"], data = _read_inline_image(path, MAX_INLINE_IMAGE_BYTES)
+    if data is None:
+        summary["warnings"].append(f"Inline image omitted because the file exceeds {MAX_INLINE_IMAGE_BYTES} bytes")
+        return {"content": [_text(summary)]}
+    if skipped:
+        if not _matches_format(data, format):
+            return _tool_error("format_mismatch", f"The existing output is not a {format} image")
+        # Inspect the exact bounded bytes that will be sent, even if the
+        # original destination is replaced during this request.
+        with tempfile.TemporaryDirectory(prefix="thumbgen-existing-preview-") as temp:
+            snapshot = Path(temp) / f"preview.{format}"
+            snapshot.write_bytes(data)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("thumbgen", timeout)
+            part = inspect(snapshot, timeout=remaining)["parts"][0]
+        width, height = part["width"], part["height"]
+        summary.update(width=width, height=height)
+        if max(width, height) > options["size"]:
+            summary["warnings"].append(
+                f"Inline image omitted because the existing image exceeds the {options['size']} px edge limit"
+            )
+            return {"content": [_text(summary)]}
     return {"content": [_text(summary), _image(data, format)]}
 
 
@@ -250,6 +297,14 @@ def _render_preview(options: JsonObject) -> JsonObject:
         return _render_to(Path(options["output_path"]).absolute(), options, saved=True)
     with tempfile.TemporaryDirectory(prefix="thumbgen-preview-") as temp:
         return _render_to(Path(temp) / f"preview.{options['format']}", options, saved=False)
+
+
+def _batch_memory_budget(max_decode_mib: int, workers: int, input_count: int) -> int:
+    # Match execution_configuration in src/isolated.cpp. The requested worker
+    # count also sets the total thread budget.
+    active_workers = min(workers, input_count)
+    fixed_reserve = 128 + active_workers * (128 + 8 * (workers // active_workers))
+    return min(fixed_reserve + 2 * max_decode_mib, 4096)
 
 
 def _render_batch_previews(options: JsonObject) -> JsonObject:
@@ -274,7 +329,8 @@ def _render_batch_previews(options: JsonObject) -> JsonObject:
                 errors.append(event["error"])
 
         result = batch(
-            manifest, jobs=workers, threads=workers, memory_limit_mb=min(options["max_decode_mib"] * 2, 4096),
+            manifest, jobs=workers, threads=workers,
+            memory_limit_mb=_batch_memory_budget(options["max_decode_mib"], workers, len(inputs)),
             task_timeout_ms=int(timeout * 1000), timeout=timeout, check=False, on_event=collect_error,
         )
         counts = result["summary"]
@@ -286,20 +342,28 @@ def _render_batch_previews(options: JsonObject) -> JsonObject:
         by_id = {row["id"]: row for row in result["results"]}
         items = []
         images = []
+        remaining_bytes = MAX_INLINE_IMAGE_BYTES
         for job in manifest["jobs"]:
             job_id = job["id"]
             row = by_id.get(job_id, {})
             output, = row.get("outputs") or [{}]
             item = {"source_path": job["input"], "status": row.get("status", "not_attempted"),
-                    "warnings": row.get("warnings", [])}
+                    "warnings": list(row.get("warnings", []))}
             error = row.get("error") or output.get("error")
             if error:
                 item["error"] = error
             items.append(item)
             if options["include_images"] and output.get("status") == "success":
+                byte_size, data = _read_inline_image(outputs[job_id], remaining_bytes)
+                if data is None:
+                    item["warnings"].append(
+                        f"Inline image omitted because it exceeds the remaining batch budget of {remaining_bytes} bytes"
+                    )
+                    continue
+                remaining_bytes -= byte_size
                 images.extend([
                     {"type": "text", "text": f"{int(job_id) + 1}. {Path(job['input']).name}"},
-                    _image(outputs[job_id].read_bytes(), format),
+                    _image(data, format),
                 ])
         summary = {key: counts.get(key, 0) for key in ("total", "success", "partial", "failed", "skipped", "cancelled")}
         return {"content": [_text({"summary": summary, "items": items}), *images], "isError": summary["success"] == 0}
@@ -344,35 +408,71 @@ def _reject_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant: {value}")
 
 
-def _response(line: bytes) -> JsonObject | None:
+@dataclass
+class _Session:
+    protocol_version: str | None = None
+
+    def initialize(self, params: JsonObject) -> JsonObject:
+        version = params.get("protocolVersion")
+        capabilities = params.get("capabilities")
+        client = params.get("clientInfo")
+        if not isinstance(version, str) or not version:
+            raise InvalidParams("protocolVersion must be a non-empty string")
+        if not isinstance(capabilities, dict):
+            raise InvalidParams("capabilities must be an object")
+        if not isinstance(client, dict) or not isinstance(client.get("name"), str) or not client["name"]:
+            raise InvalidParams("clientInfo must be an object with a non-empty name")
+        self.protocol_version = (
+            version if version in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
+        )
+        return {
+            "protocolVersion": self.protocol_version,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "thumbgen-mcp", "version": __version__},
+        }
+
+
+def _response(line: bytes, session: _Session | None = None) -> JsonObject | list[JsonObject] | None:
     try:
-        request = json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
+        payload = json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
     except (ValueError, RecursionError):
         return _rpc_error(None, -32700, "Parse error")
+    if session is None:
+        session = _Session()
+    if isinstance(payload, list):
+        if not payload:
+            return _rpc_error(None, -32600, "Invalid Request")
+        replies = []
+        for request in payload:
+            reply = _dispatch(request, session, in_batch=True)
+            if reply is not None:
+                replies.append(reply)
+        return replies or None
+    return _dispatch(payload, session)
+
+
+def _dispatch(request: Any, session: _Session, *, in_batch: bool = False) -> JsonObject | None:
     if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
             or not isinstance(request.get("method"), str)):
         return _rpc_error(None, -32600, "Invalid Request")
+    method = request["method"]
+    params = request.get("params", {})
     if "id" not in request:
+        if not isinstance(params, (dict, list)):
+            return _rpc_error(None, -32600, "Invalid Notification")
         return None
     request_id = request["id"]
     if type(request_id) not in (int, str):
         return _rpc_error(None, -32600, "Invalid Request ID")
-    method = request["method"]
-    params = request.get("params", {})
     try:
         if method not in ("initialize", "ping", "tools/list", "tools/call"):
             return _rpc_error(request_id, -32601, "Method not found")
         if not isinstance(params, dict):
             raise InvalidParams("Request params must be an object")
         if method == "initialize":
-            version = params.get("protocolVersion", PROTOCOL_VERSIONS[0])
-            if not isinstance(version, str):
-                raise InvalidParams("protocolVersion must be a string")
-            result = {
-                "protocolVersion": version if version in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "thumbgen-mcp", "version": __version__},
-            }
+            if in_batch:
+                return _rpc_error(request_id, -32600, "Initialize must be sent outside a batch")
+            result = session.initialize(params)
         elif method == "ping":
             result = {}
         elif method == "tools/list":
@@ -388,8 +488,19 @@ def _response(line: bytes) -> JsonObject | None:
 
 
 def _serve(stdin: BinaryIO, stdout: BinaryIO) -> None:
-    for line in stdin:
-        response = _response(line)
+    session = _Session()
+    while True:
+        line = stdin.readline(MAX_FRAME_BYTES + 1)
+        if not line:
+            return
+        if len(line) > MAX_FRAME_BYTES and not line.endswith(b"\n"):
+            # Discard the rest of this frame without buffering it.
+            chunk = stdin.readline(64 * 1024)
+            while chunk and not chunk.endswith(b"\n"):
+                chunk = stdin.readline(64 * 1024)
+            response = _rpc_error(None, -32600, "Request frame exceeds maximum size")
+        else:
+            response = _response(line, session)
         if response is not None:
             stdout.write((json.dumps(response, separators=(",", ":")) + "\n").encode("utf-8"))
             stdout.flush()

@@ -9,17 +9,24 @@ import sys
 import tempfile
 from threading import Thread
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+import zipfile
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "python" / "src"
+WORKFLOWS = SOURCE.parents[1] / ".github" / "workflows"
 sys.path.insert(0, str(SOURCE))
 
 from thumbgen_cli import ThumbGenError, __version__, _mcp
+from tests.python.smoke_pypi_wheel import write_png
 
 
 def request(method, request_id=1, **params):
     return json.dumps({"jsonrpc": "2.0", "method": method, "id": request_id, "params": params}).encode("utf-8")
+
+
+def initialize(version="2025-03-26"):
+    return request("initialize", protocolVersion=version, capabilities={}, clientInfo={"name": "test-client"})
 
 
 def call(name, **arguments):
@@ -57,17 +64,60 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(_mcp._response(request("unknown"))["error"]["code"], -32601)
 
     def test_initialize_and_ping(self):
+        session = _mcp._Session()
         for offered, agreed in (
             ("2025-03-26", "2025-03-26"), ("2024-11-05", "2024-11-05"),
-            ("2020-01-01", "2024-11-05"), ("unknown", "2024-11-05"),
+            ("2020-01-01", "2025-03-26"), ("2025-11-25", "2025-03-26"), ("unknown", "2025-03-26"),
         ):
             with self.subTest(offered=offered):
-                self.assertEqual(_mcp._response(request("initialize", protocolVersion=offered))["result"], {
+                self.assertEqual(_mcp._response(initialize(offered), session)["result"], {
                     "protocolVersion": agreed, "capabilities": {"tools": {}},
                     "serverInfo": {"name": "thumbgen-mcp", "version": __version__},
                 })
+                self.assertEqual(session.protocol_version, agreed)
         self.assertEqual(_mcp._response(request("ping", "client-1")),
                          {"jsonrpc": "2.0", "id": "client-1", "result": {}})
+
+    def test_initialize_requires_valid_params_and_keeps_negotiated_version(self):
+        session = _mcp._Session()
+        _mcp._response(initialize("2024-11-05"), session)
+        valid_params = json.loads(initialize())["params"]
+        for params in (
+            None, [], {},
+            {key: value for key, value in valid_params.items() if key != "protocolVersion"},
+            {key: value for key, value in valid_params.items() if key != "capabilities"},
+            {key: value for key, value in valid_params.items() if key != "clientInfo"},
+            {**valid_params, "protocolVersion": ""},
+            {**valid_params, "protocolVersion": 1},
+            {**valid_params, "capabilities": []},
+            {**valid_params, "clientInfo": []},
+            {**valid_params, "clientInfo": {}},
+            {**valid_params, "clientInfo": {"name": ""}},
+            {**valid_params, "clientInfo": {"name": 5}},
+        ):
+            with self.subTest(params=params):
+                raw = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": params}).encode()
+                self.assertEqual(_mcp._response(raw, session)["error"]["code"], -32602)
+                self.assertEqual(session.protocol_version, "2024-11-05")
+        missing = b'{"jsonrpc":"2.0","id":9,"method":"initialize"}'
+        self.assertEqual(_mcp._response(missing, session)["error"]["code"], -32602)
+
+    def test_jsonrpc_batch_filters_notifications_and_keeps_errors(self):
+        notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        ping = json.loads(request("ping", "batch-ping"))
+        unknown = json.loads(request("unknown", 2))
+        batch = json.dumps([notification, ping, None, {}, unknown, json.loads(initialize())]).encode()
+        stdout = io.BytesIO()
+        _mcp._serve(io.BytesIO(initialize() + b"\n" + batch + b"\n"), stdout)
+        init, replies = map(json.loads, stdout.getvalue().splitlines())
+        self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(replies[0], {"jsonrpc": "2.0", "id": "batch-ping", "result": {}})
+        self.assertEqual([item["id"] for item in replies[1:]], [None, None, 2, 1])
+        self.assertEqual([item["error"]["code"] for item in replies[1:]], [-32600, -32600, -32601, -32600])
+        self.assertIsNone(_mcp._response(json.dumps([notification, notification]).encode()))
+        self.assertEqual(_mcp._response(b"[]"), {
+            "jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"},
+        })
 
     def test_tools_list(self):
         tools = _mcp._response(request("tools/list"))["result"]["tools"]
@@ -82,6 +132,9 @@ class ProtocolTests(unittest.TestCase):
         preview = tools[1]["inputSchema"]
         self.assertEqual(preview["required"], ["path"])
         self.assertEqual(preview["properties"]["size"]["default"], 768)
+        for schema in (preview, tools[2]["inputSchema"]):
+            self.assertEqual(schema["properties"]["part"]["maximum"], 2147483647)
+            self.assertEqual(schema["properties"]["input_space"]["minLength"], 1)
         self.assertTrue(tools[1]["annotations"]["destructiveHint"])
         self.assertTrue(tools[0]["annotations"]["readOnlyHint"])
         self.assertTrue(tools[2]["annotations"]["readOnlyHint"])
@@ -104,6 +157,8 @@ class ProtocolTests(unittest.TestCase):
             ("render_preview", {"path": "x", "size": 1025}),
             ("render_preview", {"path": "x", "size": 64.0}),
             ("render_preview", {"path": "x", "size": True}),
+            ("render_preview", {"path": "x", "part": 2147483648}),
+            ("render_preview", {"path": "x", "input_space": ""}),
             ("render_preview", {"path": "x", "unknown": 1}),
             ("render_preview", {"path": "x", "format": "jpg"}),
             ("render_preview", {"path": "x", "quality": 0}),
@@ -125,6 +180,8 @@ class ProtocolTests(unittest.TestCase):
             ("render_batch_previews", {"inputs": ["x"], "include_images": 1}),
             ("render_batch_previews", {"inputs": ["x"], "size": 513}),
             ("render_batch_previews", {"inputs": ["x"], "workers": 5}),
+            ("render_batch_previews", {"inputs": ["x"], "part": 2147483648}),
+            ("render_batch_previews", {"inputs": ["x"], "input_space": ""}),
         ):
             with self.subTest(tool=tool, arguments=arguments):
                 self.assertEqual(call(tool, **arguments)["error"]["code"], -32602)
@@ -136,6 +193,25 @@ class ProtocolTests(unittest.TestCase):
         parse_error, ping = map(json.loads, stdout.getvalue().splitlines())
         self.assertEqual(parse_error["error"]["code"], -32700)
         self.assertEqual(ping["result"], {})
+
+    def test_oversized_frame_is_drained_in_bounded_reads(self):
+        class BoundedInput(io.BytesIO):
+            def readline(self, size=-1):
+                if not 0 < size <= _mcp.MAX_FRAME_BYTES + 1:
+                    raise AssertionError(f"Unbounded read: {size}")
+                return super().readline(size)
+
+        ping = request("ping")
+        limit = _mcp.MAX_FRAME_BYTES
+        exact = ping + b" " * (limit - len(ping))
+        oversized = exact + b" " * (3 * 64 * 1024)
+        stdout = io.BytesIO()
+        _mcp._serve(BoundedInput(exact + b"\n" + oversized + b"\n" + ping + b"\n" + oversized), stdout)
+        first, overflow, second, unterminated_overflow = map(json.loads, stdout.getvalue().splitlines())
+        self.assertEqual(first, second)
+        self.assertEqual(first["result"], {})
+        self.assertEqual(overflow, unterminated_overflow)
+        self.assertEqual(overflow["error"], {"code": -32600, "message": "Request frame exceeds maximum size"})
 
     def test_live_stdio_subprocess(self):
         mock_inspection = (
@@ -160,14 +236,14 @@ class ProtocolTests(unittest.TestCase):
             try:
                 source = "图像.png"
                 process.stdin.write(
-                    request("initialize", 1, protocolVersion="2025-03-26") + b"\n"
+                    initialize() + b"\n"
                     b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
                     + request("tools/call", 2, name="inspect_image", arguments={"path": source}) + b"\n"
                 )
                 process.stdin.flush()
                 # The replies must arrive while the input stream is still open.
-                initialize, inspected = (json.loads(replies.get(timeout=5)) for _ in range(2))
-                self.assertEqual(initialize["id"], 1)
+                initialized, inspected = (json.loads(replies.get(timeout=5)) for _ in range(2))
+                self.assertEqual(initialized["id"], 1)
                 self.assertEqual(inspected["id"], 2)
                 self.assertEqual(first_text(inspected["result"]), {"input": source, "ok": True})
                 process.stdin.close()
@@ -210,8 +286,8 @@ class ToolTests(unittest.TestCase):
                 visualize="depth", data_range=[0, 2], display="sRGB", view="Film",
             )["result"]
         options = mock.call_args.kwargs
-        self.assertEqual(options["extra_args"], ["--max-decode-mib", "512"])
-        self.assertEqual((options["threads"], options["sizes"], options["timeout"]), (2, [96], 30))
+        self.assertEqual(options["extra_args"][:2], ["--max-decode-mib", "512"])
+        self.assertEqual((options["threads"], options["sizes"], options["timeout"]), (2, [96], 35))
         self.assertEqual((options["part_name"], options["data_range"]), ("beauty", (0, 2)))
         self.assertFalse(options["output"].parent.exists())
         self.assertEqual(first_text(result), {
@@ -259,6 +335,63 @@ class ToolTests(unittest.TestCase):
             result = call("render_preview", **arguments, existing="replace")["result"]
             self.assertEqual(first_text(result)["status"], "success")
 
+    def test_saved_preview_allows_native_timeout_cleanup_before_outer_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "saved.png"
+            with patch.object(_mcp, "convert", side_effect=ThumbGenError("worker_timeout", "Deadline", 4)) as convert:
+                result = call("render_preview", path="test.exr", output_path=str(path), timeout_seconds=1.25)["result"]
+            options = convert.call_args.kwargs
+            self.assertEqual(options["output"], path)
+            self.assertEqual(options["timeout"], 6.25)
+            self.assertEqual(options["extra_args"], [
+                "--max-decode-mib", "512", "--startup-timeout-ms", "1250", "--task-timeout-ms", "1250",
+            ])
+            self.assertTrue(result["isError"])
+            self.assertEqual(first_text(result)["error"]["code"], "worker_timeout")
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_skip_oversized_file_reports_byte_limit_without_reading_it(self):
+        skipped = {"outputs": [{"status": "skipped", "reason": "output_exists"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "oversized.png"
+            with path.open("wb") as image:
+                image.truncate(_mcp.MAX_INLINE_IMAGE_BYTES + 1)
+            with path.open("rb", buffering=0) as file:
+                guarded = Mock(wraps=file)
+                guarded.read.side_effect = AssertionError("Oversized bytes must not be read")
+                with patch.object(Path, "open", return_value=guarded) as opened:
+                    guarded.__enter__ = Mock(return_value=guarded)
+                    guarded.__exit__ = Mock(return_value=False)
+                    with patch.object(_mcp, "convert", return_value=skipped), patch.object(_mcp, "inspect") as inspect:
+                        result = call("render_preview", path="test.exr", output_path=str(path), existing="skip")["result"]
+                opened.assert_called_once_with("rb", buffering=0)
+                guarded.read.assert_not_called()
+                inspect.assert_not_called()
+        summary = first_text(result)
+        self.assertEqual(len(result["content"]), 1)
+        self.assertEqual(summary["status"], "skipped")
+        self.assertEqual(summary["byte_size"], _mcp.MAX_INLINE_IMAGE_BYTES + 1)
+        self.assertIn("file exceeds", summary["warnings"][0])
+
+    def test_skip_oversized_dimensions_checks_only_bounded_image(self):
+        skipped = {"outputs": [{"status": "skipped"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "large.png"
+            write_png(path)
+            with patch.object(_mcp, "convert", return_value=skipped), patch.object(
+                _mcp, "inspect", return_value={"parts": [{"width": 1025, "height": 16}]},
+            ) as inspect:
+                result = call("render_preview", path="test.exr", size=1024,
+                              output_path=str(path), existing="skip")["result"]
+            snapshot, = inspect.call_args.args
+            self.assertNotEqual(snapshot, path)
+            self.assertFalse(snapshot.parent.exists())
+            self.assertTrue(path.exists())
+        summary = first_text(result)
+        self.assertEqual(len(result["content"]), 1)
+        self.assertEqual(summary["width"], 1025)
+        self.assertIn("1024 px edge limit", summary["warnings"][0])
+
     def test_batch_defaults_partial_success_and_cleanup(self):
         def batch(manifest, **options):
             good, bad = manifest["jobs"]
@@ -293,6 +426,31 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(result["content"][1], {"type": "text", "text": "1. test.exr"})
         self.assertEqual(result["content"][2]["mimeType"], "image/jpeg")
 
+    def test_batch_memory_reserve_matches_native_workers_and_thread_budget(self):
+        for requested, count, expected in ((1, 1, 392), (2, 1, 400), (2, 2, 528), (4, 3, 664), (4, 4, 800)):
+            with self.subTest(workers=requested, count=count):
+                self.assertEqual(_mcp._batch_memory_budget(64, requested, count), expected)
+        self.assertEqual(_mcp._batch_memory_budget(2048, 4, 16), 4096)
+
+    def test_batch_image_budget_omits_oversized_item_and_keeps_later_small_items(self):
+        data = (b"123456", b"too big", b"7890")
+
+        def batch(manifest, **options):
+            rows = []
+            for job, contents in zip(manifest["jobs"], data):
+                Path(job["outputs"][0]["path"]).write_bytes(contents)
+                rows.append({"id": job["id"], "status": "success", "outputs": [{"status": "success"}]})
+            return {"summary": {"total": 3, "success": 3}, "results": rows, "returncode": 0}
+
+        with patch.object(_mcp, "MAX_INLINE_IMAGE_BYTES", 10), patch.object(_mcp, "batch", side_effect=batch):
+            result = call("render_batch_previews", inputs=["first.png", "second.png", "third.png"])["result"]
+        summary = first_text(result)
+        self.assertEqual(summary["summary"]["success"], 3)
+        self.assertIn("remaining batch budget of 4 bytes", summary["items"][1]["warnings"][0])
+        self.assertEqual(summary["items"][1]["status"], "success")
+        self.assertEqual([item["text"] for item in result["content"][1::2]], ["1. first.png", "3. third.png"])
+        self.assertEqual([base64.b64decode(item["data"]) for item in result["content"][2::2]], [data[0], data[2]])
+
     def test_batch_all_failed_and_summary_only(self):
         for successes in (0, 1):
             with self.subTest(successes=successes), patch.object(_mcp, "batch", return_value={
@@ -314,6 +472,62 @@ class ToolTests(unittest.TestCase):
             result = call("render_batch_previews", inputs=["test.exr"])["result"]
         self.assertTrue(result["isError"])
         self.assertEqual(first_text(result)["error"], {"code": "invalid_request", "message": "Invalid output"})
+
+
+class NativeBatchTests(unittest.TestCase):
+    def test_real_batch_with_64_mib_decode_limit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            binary = os.environ.get("THUMBGEN_BINARY")
+            archive_dir = os.environ.get("THUMBGEN_RELEASE_ARCHIVE_DIR")
+            if not binary and archive_dir and os.name == "nt":
+                version = os.environ.get("THUMBGEN_RELEASE_VERSION", "").removeprefix("v")
+                candidates = (version,) if version else ("0.1.9", "0.1.8")
+                for candidate in candidates:
+                    archive = Path(archive_dir) / f"thumbgen-{candidate}-windows-x64.zip"
+                    if archive.is_file():
+                        with zipfile.ZipFile(archive) as release:
+                            release.extractall(directory, [member for member in release.namelist()
+                                                           if member.startswith("ThumbGen/bin/")])
+                        binary = str(directory / "ThumbGen/bin/thumbgen.exe")
+                        break
+            if not binary:
+                self.skipTest("Set THUMBGEN_BINARY or supply Windows release archives for native coverage")
+            paths = [directory / f"source-{index}.png" for index in range(2)]
+            for path in paths:
+                write_png(path)
+            with patch.dict(os.environ, {"THUMBGEN_BINARY": binary}):
+                result = call("render_batch_previews", inputs=list(map(str, paths)), size=64,
+                              format="png", max_decode_mib=64)["result"]
+        self.assertFalse(result["isError"], first_text(result))
+        self.assertEqual(first_text(result)["summary"]["success"], 2)
+        self.assertEqual(len(result["content"]), 5)
+
+
+class WorkflowTests(unittest.TestCase):
+    def load_workflow(self, name):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is required for workflow validation")
+        return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+
+    def test_pypi_build_and_windows_smoke_checkout_release_tag_refs(self):
+        jobs = self.load_workflow("pypi.yml")["jobs"]
+        for job in ("build", "smoke-windows"):
+            with self.subTest(job=job):
+                checkout, = [step for step in jobs[job]["steps"]
+                             if step.get("uses", "").startswith("actions/checkout@")]
+                self.assertEqual(checkout["with"]["ref"], "refs/tags/${{ github.event.release.tag_name || inputs.tag }}")
+
+    def test_pages_write_permissions_are_scoped_to_deploy(self):
+        workflow = self.load_workflow("pages.yml")
+        build, deploy = (workflow["jobs"][name] for name in ("build", "deploy"))
+        self.assertEqual(workflow["permissions"], {})
+        self.assertEqual(build["permissions"], {"contents": "read", "pages": "read"})
+        self.assertEqual(deploy["permissions"], {"pages": "write", "id-token": "write"})
+        self.assertEqual(deploy["needs"], "build")
+        self.assertTrue(any(step.get("uses") == "actions/configure-pages@v5" for step in build["steps"]))
 
 
 if __name__ == "__main__":
