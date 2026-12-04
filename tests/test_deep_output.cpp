@@ -27,7 +27,7 @@ static void fixture(const fs::path& path,const std::vector<DeepSample>& samples,
     case Layout::opacity:names={"A","Z","Zback"};break;
     }
     OIIO::ImageSpec spec(width,height,int(names.size()),OIIO::TypeDesc::FLOAT);spec.deep=true;spec.channelnames=names;
-    spec.alpha_channel=spec.nchannels-3;spec.z_channel=spec.nchannels-2;spec.attribute("compression","zips");spec.x=spec.full_x=-3;spec.y=spec.full_y=4;
+    spec.alpha_channel=spec.nchannels-3;spec.z_channel=spec.nchannels-2;spec.attribute("compression","zips");spec.attribute("DateTime","2026:01:01 00:00:00");spec.x=spec.full_x=-3;spec.y=spec.full_y=4;
     OIIO::ImageBuf image(spec);if(tiled)image.set_write_tiles(2,2,1);
     for(int y=0;y<height;++y)for(int x=0;x<width;++x){
         auto count=checker && (x+y)%2?0:samples.size();image.set_deep_samples(x-3,y+4,0,int(count));
