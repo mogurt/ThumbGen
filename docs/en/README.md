@@ -1,6 +1,6 @@
 # ThumbGen documentation
 
-[Home](../../README.en.md) · [简体中文](../README.md)
+[Home](../../README.md) · [简体中文](../README.md)
 
 | Guide | Contents |
 | --- | --- |

@@ -1,18 +1,20 @@
-# 批处理示例
+# Batch manifest examples
 
-这些清单演示多尺寸、连续帧、数据通道和 Cryptomatte 的常见用法。先把各清单的 input 改成自己的素材路径，再设置 outputs 中的保存位置。相对路径以清单目录为基准。
+[简体中文](README.zh-CN.md) · [Home](../../README.md)
 
-| 清单 | 用途 |
+These manifests demonstrate multi-size thumbnails, frame sequences, AOV data channels and Cryptomatte overviews. Replace `input` with your own files and adjust the `outputs` paths before running; relative paths are resolved against the manifest's directory.
+
+| Manifest | Use case |
 | --- | --- |
-| [普通图片](colour.jobs.json) | 同一图片生成两个尺寸 |
-| [连续帧](sequence.jobs.json) | 固定同一序列的主画面选择 |
-| [数据通道](data.jobs.json) | 深度、法线、矢量与 ID 预览 |
-| [Cryptomatte](cryptomatte.jobs.json) | 完整家族的覆盖率总览 |
+| [colour.jobs.json](colour.jobs.json) | Two preview sizes from a single source image |
+| [sequence.jobs.json](sequence.jobs.json) | Consistent layer selection across an image sequence |
+| [data.jobs.json](data.jobs.json) | Depth, normal, vector and integer ID previews |
+| [cryptomatte.jobs.json](cryptomatte.jobs.json) | Stable-color overview of a full Cryptomatte family |
 
 ```sh
 thumbgen batch --manifest examples/public/colour.jobs.json --json
 ```
 
-默认遇到已有目标文件会报错。重复运行可将 defaults.existing 改为 skip 或 replace，详见[文件处理](../../docs/files.md)。
+Existing output targets raise an error by default. Set `defaults.existing` to `skip` or `replace` for reruns; see [files and reruns](../../docs/en/files.md).
 
-找不到示例中的通道时，先用 `thumbgen inspect INPUT --json` 查看实际名称。公开素材可从[示例素材](../../docs/public-assets.md)中获取；完整参数见[批处理指南](../../docs/protocol.md)。
+If a channel name differs in your EXR, inspect it first with `thumbgen inspect INPUT --json`. Publicly redistributable test EXRs are listed in [sample images](../../docs/en/public-assets.md), and full manifest fields are documented in [batch processing](../../docs/en/protocol.md).

@@ -169,8 +169,13 @@ jobs:
           unzip -p "$windows" ThumbGen/DEPENDENCIES.json | jq -e --arg commit "$COMMIT" --arg version "$VERSION" '.commit == $commit and .version == $version'
           tar -xOzf "$linux" ThumbGen/DEPENDENCIES.json | jq -e --arg commit "$COMMIT" --arg version "$VERSION" '.commit == $commit and .version == $version'
           sha256sum "$linux" "$windows" > SHA256SUMS
+          cat > release-header.md <<EOF
+Standalone prebuilt archives for **Windows x64** and **Linux x86_64 (glibc >= 2.17)** with OpenImageIO and OpenColorIO runtime libraries bundled — no Python or compiler required. Verify downloads against \`SHA256SUMS\`.
+
+[Getting started](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/en/getting-started.md) · [CLI reference](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/en/cli.md) · [中文快速上手](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/getting-started.md)
+EOF
           gh release create "$tag" "$windows" "$linux" SHA256SUMS --repo "$GITHUB_REPOSITORY" \
-            --target "$COMMIT" --title "ThumbGen $VERSION" --generate-notes --draft
+            --target "$COMMIT" --title "ThumbGen $VERSION" --notes-file release-header.md --generate-notes --draft
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | [.name, .digest] | @tsv' > uploaded
           for file in "$windows" "$linux" SHA256SUMS; do
             hash=$(sha256sum "$file" | cut -d ' ' -f1)

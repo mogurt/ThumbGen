@@ -1,6 +1,6 @@
 # ThumbGen 使用指南
 
-[项目首页](../README.md) · [English](en/README.md)
+[项目首页](../README.zh-CN.md) · [English](en/README.md)
 
 | 指南 | 内容 |
 | --- | --- |
