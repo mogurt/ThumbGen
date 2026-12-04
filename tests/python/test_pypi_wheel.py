@@ -83,12 +83,12 @@ class SyntheticWheels(unittest.TestCase):
         self.dist = self.directory / "dist"
 
     def make_archives(self, *, windows_version="1.2.3", linux_version="1.2.3", needed="libOpenImageIO.so.3.2",
-                      target="./libOpenImageIO.so.3.2.1"):
+                      target="./libOpenImageIO.so.3.2.1", windows_commit="a" * 40, linux_commit="a" * 40):
         self.common = {
             "LICENSE": b"license\n",
             "NOTICE": b"notice\n",
             "README.txt": b"readme\n",
-            "DEPENDENCIES.json": json.dumps({"version": windows_version}).encode(),
+            "DEPENDENCIES.json": json.dumps({"version": windows_version, "commit": windows_commit}).encode(),
             "licenses/codec/LICENSE": b"codec license\n",
             "provenance/source.json": b"{}\n",
             "share/ThumbGen/default.txt": b"settings\n",
@@ -100,7 +100,7 @@ class SyntheticWheels(unittest.TestCase):
         with tarfile.open(self.linux, "w:gz") as tar_archive:
             for name, data in {
                 **self.common,
-                "DEPENDENCIES.json": json.dumps({"version": linux_version}).encode(),
+                "DEPENDENCIES.json": json.dumps({"version": linux_version, "commit": linux_commit}).encode(),
                 "bin/thumbgen": elf_fixture(needed, "libm.so.6"),
                 "lib/libOpenImageIO.so.3.2.1": self.library,
                 "lib/libjpeg.so.8": elf_fixture("libc.so.6"),
@@ -177,6 +177,29 @@ class SyntheticWheels(unittest.TestCase):
                 self.make_archives(**{f"{platform}_version": "1.2.4"})
                 with self.assertRaisesRegex(ValueError, "DEPENDENCIES.json version"):
                     self.build()
+
+    def test_commit_matches_both_archives(self):
+        self.make_archives()
+        command = [
+            sys.executable, str(SOURCE / "build_wheels.py"), "--version", "1.2.3", "--commit", "a" * 40,
+            "--windows-zip", str(self.windows), "--linux-tar", str(self.linux),
+            "--sha256sums", str(self.sums), "--output-dir", str(self.dist),
+        ]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(list(self.dist.glob("*.whl"))), 2)
+
+    def test_commit_mismatch_in_either_archive_rejects_both_wheels(self):
+        for system in ("windows", "linux"):
+            with self.subTest(platform=system):
+                self.make_archives(**{f"{system}_commit": "b" * 40})
+                with self.assertRaisesRegex(ValueError, "DEPENDENCIES.json commit .* does not match"):
+                    builder.build_wheels("v1.2.3", self.windows, self.linux, self.sums, self.dist, commit="a" * 40)
+                self.assertFalse(self.dist.exists())
+
+    def test_commit_rejects_non_full_sha(self):
+        with self.assertRaisesRegex(ValueError, "Commit must be a 40-hex SHA"):
+            builder.build_wheels("v1.2.3", self.windows, self.linux, self.sums, self.dist, commit="abc123")
 
     def test_missing_non_system_needed_library_is_rejected(self):
         self.make_archives(needed="libstdc++.so.6")

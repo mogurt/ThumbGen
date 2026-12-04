@@ -202,13 +202,18 @@ def read_linux(path: Path) -> dict[str, bytes]:
     return files
 
 
-def verify_runtime(files: dict[str, bytes], version: str, executable: str) -> None:
+def verify_runtime(files: dict[str, bytes], version: str, executable: str, commit: str | None = None) -> None:
     for name in (executable, "DEPENDENCIES.json", "LICENSE", "NOTICE", "README.txt"):
         if ROOT + name not in files:
             raise ValueError(f"Missing runtime member: {ROOT}{name}")
-    actual = json.loads(files[ROOT + "DEPENDENCIES.json"]).get("version")
+    metadata = json.loads(files[ROOT + "DEPENDENCIES.json"])
+    if not isinstance(metadata, dict):
+        raise ValueError("DEPENDENCIES.json must contain an object")
+    actual = metadata.get("version")
     if actual != version:
         raise ValueError(f"DEPENDENCIES.json version {actual!r} does not match {version}")
+    if commit is not None and metadata.get("commit") != commit:
+        raise ValueError(f"DEPENDENCIES.json commit {metadata.get('commit')!r} does not match {commit} ({executable})")
 
 
 def wheel_metadata(project: dict, version: str) -> bytes:
@@ -273,15 +278,18 @@ def write_member(wheel: zipfile.ZipFile, name: str, data: bytes, mode: int) -> N
 
 def build_wheels(
     version: str, windows_zip: Path, linux_tar: Path, sha256sums: Path, output_dir: Path,
+    *, commit: str | None = None,
 ) -> tuple[Path, Path]:
     version = version.removeprefix("v")
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version):
         raise ValueError("Version must be X.Y.Z, optionally prefixed with v")
+    if commit is not None and not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+        raise ValueError("Commit must be a 40-hex SHA")
     verify_archives(sha256sums, windows_zip, linux_tar)
     windows = read_windows(windows_zip)
-    verify_runtime(windows, version, "bin/thumbgen.exe")
+    verify_runtime(windows, version, "bin/thumbgen.exe", commit)
     linux = read_linux(linux_tar)
-    verify_runtime(linux, version, "bin/thumbgen")
+    verify_runtime(linux, version, "bin/thumbgen", commit)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output_dir) as temp:
@@ -299,6 +307,7 @@ def build_wheels(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--commit", help="Verify both archives were built from this 40-hex commit SHA")
     parser.add_argument("--windows-zip", required=True, type=Path)
     parser.add_argument("--linux-tar", required=True, type=Path)
     parser.add_argument("--sha256sums", required=True, type=Path)

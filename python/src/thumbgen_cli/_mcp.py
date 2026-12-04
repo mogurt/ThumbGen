@@ -21,6 +21,7 @@ from . import ThumbGenError, __version__, batch, convert, inspect
 JsonObject = dict[str, Any]
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 MAX_FRAME_BYTES = 1024 * 1024
+MAX_JSONRPC_BATCH_SIZE = 16
 MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024
 NATIVE_CLEANUP_GRACE_SECONDS = 5
 MIME_TYPES = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp"}
@@ -197,17 +198,34 @@ def _image(data: bytes, format: str) -> JsonObject:
     return {"type": "image", "mimeType": MIME_TYPES[format], "data": base64.b64encode(data).decode("ascii")}
 
 
+@dataclass
+class _InlineBudget:
+    remaining: int
+
+    def image(self, data: bytes, format: str) -> JsonObject:
+        content = _image(data, format)
+        self.remaining -= len(data)
+        return content
+
+
+def _same_image(left: os.stat_result, right: os.stat_result) -> bool:
+    return (os.path.samestat(left, right) and left.st_size == right.st_size
+            and left.st_mtime_ns == right.st_mtime_ns and left.st_ctime_ns == right.st_ctime_ns)
+
+
 def _read_inline_image(path: Path, remaining_bytes: int) -> tuple[int, bytes | None]:
+    planned = path.lstat()
+    if not stat.S_ISREG(planned.st_mode):
+        raise ThumbGenError("invalid_output", "Preview output must be a regular file", None)
     with path.open("rb", buffering=0) as image:
         before = os.fstat(image.fileno())
-        if not stat.S_ISREG(before.st_mode):
-            raise ThumbGenError("invalid_output", "Preview output must be a regular file", None)
+        if not _same_image(planned, before):
+            raise ThumbGenError("output_changed", "Preview output changed before it could be read", None)
         if before.st_size > remaining_bytes:
             return before.st_size, None
         data = image.read(before.st_size)
         after = os.fstat(image.fileno())
-        if (after.st_size != len(data) or after.st_size != before.st_size
-                or after.st_mtime_ns != before.st_mtime_ns):
+        if before.st_size != len(data) or not _same_image(before, after):
             raise ThumbGenError("output_changed", "Preview output changed while being read", None)
         return len(data), data
 
@@ -216,17 +234,15 @@ def _tool_error(code: str, message: str) -> JsonObject:
     return {"content": [_text({"error": {"code": code, "message": message}})], "isError": True}
 
 
-def _inspect_image(options: JsonObject) -> JsonObject:
+def _inspect_image(options: JsonObject, _budget: _InlineBudget) -> JsonObject:
     metadata = inspect(options["path"], timeout=options["timeout_seconds"])
     return {"content": [_text(metadata)]}
 
 
-def _render_to(path: Path, options: JsonObject, *, saved: bool) -> JsonObject:
+def _render_to(path: Path, options: JsonObject) -> JsonObject:
     source = options["path"]
     format = options["format"]
     timeout = options["timeout_seconds"]
-    process_timeout = timeout + NATIVE_CLEANUP_GRACE_SECONDS
-    deadline = time.monotonic() + process_timeout
     native_timeout_ms = str(int(timeout * 1000))
     specific = {
         key: options[key] for key in (
@@ -235,8 +251,8 @@ def _render_to(path: Path, options: JsonObject, *, saved: bool) -> JsonObject:
         ) if key in options
     }
     result = convert(
-        source, output=path, sizes=[options["size"]], format=format, threads=2, timeout=process_timeout,
-        existing=options.get("existing", "error"),
+        source, output=path, sizes=[options["size"]], format=format, threads=2,
+        timeout=timeout + NATIVE_CLEANUP_GRACE_SECONDS, existing="error",
         data_range=tuple(options["data_range"]) if "data_range" in options else None,
         extra_args=[
             "--max-decode-mib", str(options["max_decode_mib"]),
@@ -245,43 +261,28 @@ def _render_to(path: Path, options: JsonObject, *, saved: bool) -> JsonObject:
         **specific,
     )
     output = result["outputs"][0]
-    summary = {
+    return {
         "source_path": source, "format": format, "status": output["status"],
         "warnings": list(result.get("warnings", [])),
         "selected": result.get("selection", {}).get("chosen"),
+        "width": output["width"], "height": output["height"],
     }
-    if saved:
-        summary["output_path"] = str(path)
-    skipped = output["status"] == "skipped"
-    if skipped:
-        summary["reason"] = output.get("reason", "output_exists")
-        summary["selected"] = None
-    else:
-        summary.update(width=output["width"], height=output["height"])
-    summary["byte_size"], data = _read_inline_image(path, MAX_INLINE_IMAGE_BYTES)
+
+
+def _preview_bytes(path: Path, summary: JsonObject, budget: _InlineBudget) -> bytes | None:
+    summary["byte_size"], data = _read_inline_image(path, budget.remaining)
     if data is None:
-        summary["warnings"].append(f"Inline image omitted because the file exceeds {MAX_INLINE_IMAGE_BYTES} bytes")
-        return {"content": [_text(summary)]}
-    if skipped:
-        if not _matches_format(data, format):
-            return _tool_error("format_mismatch", f"The existing output is not a {format} image")
-        # Inspect the exact bounded bytes that will be sent, even if the
-        # original destination is replaced during this request.
-        with tempfile.TemporaryDirectory(prefix="thumbgen-existing-preview-") as temp:
-            snapshot = Path(temp) / f"preview.{format}"
-            snapshot.write_bytes(data)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired("thumbgen", timeout)
-            part = inspect(snapshot, timeout=remaining)["parts"][0]
-        width, height = part["width"], part["height"]
-        summary.update(width=width, height=height)
-        if max(width, height) > options["size"]:
-            summary["warnings"].append(
-                f"Inline image omitted because the existing image exceeds the {options['size']} px edge limit"
-            )
-            return {"content": [_text(summary)]}
-    return {"content": [_text(summary), _image(data, format)]}
+        summary["warnings"].append(
+            f"Inline image omitted because the file exceeds the remaining inline budget of {budget.remaining} bytes"
+        )
+    return data
+
+
+def _preview_result(summary: JsonObject, data: bytes | None, budget: _InlineBudget) -> JsonObject:
+    content = [_text(summary)]
+    if data is not None:
+        content.append(budget.image(data, summary["format"]))
+    return {"content": content}
 
 
 def _matches_format(data: bytes, format: str) -> bool:
@@ -292,11 +293,110 @@ def _matches_format(data: bytes, format: str) -> bool:
     return data.startswith(b"RIFF") and data[8:12] == b"WEBP"
 
 
-def _render_preview(options: JsonObject) -> JsonObject:
-    if "output_path" in options:
-        return _render_to(Path(options["output_path"]).absolute(), options, saved=True)
-    with tempfile.TemporaryDirectory(prefix="thumbgen-preview-") as temp:
-        return _render_to(Path(temp) / f"preview.{options['format']}", options, saved=False)
+def _existing_output(path: Path, source: Path) -> bool:
+    try:
+        target = path.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(target.st_mode):
+        raise ThumbGenError("output_symlink", "Output must not be a symbolic link", None)
+    if not stat.S_ISREG(target.st_mode):
+        raise ThumbGenError("output_not_regular", "Existing output must be a regular file", None)
+    try:
+        source_info = source.stat()
+    except FileNotFoundError:
+        return True
+    if os.path.samestat(target, source_info):
+        raise ThumbGenError("output_aliases_input", "Output aliases the input file", None)
+    return True
+
+
+def _skipped_preview(path: Path, options: JsonObject, budget: _InlineBudget, deadline: float) -> JsonObject:
+    format = options["format"]
+    summary = {
+        "source_path": options["path"], "format": format, "output_path": str(path),
+        "status": "skipped", "reason": "output_exists", "warnings": [], "selected": None,
+    }
+    try:
+        observed = path.lstat()
+        data = _preview_bytes(path, summary, budget)
+    except FileNotFoundError:
+        summary["warnings"].append("The existing output disappeared before it could be read")
+        data = None
+    if data is None:
+        return _preview_result(summary, data, budget)
+    if not _matches_format(data, format):
+        return _tool_error("format_mismatch", f"The existing output is not a {format} image")
+    if not _same_image(path.lstat(), observed):
+        raise ThumbGenError("output_changed", "Existing output changed before inspection", None)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("thumbgen", options["timeout_seconds"])
+    part = inspect(path, timeout=remaining)["parts"][0]
+    if not _same_image(path.lstat(), observed):
+        raise ThumbGenError("output_changed", "Existing output changed during inspection", None)
+    width, height = part["width"], part["height"]
+    summary.update(width=width, height=height)
+    if max(width, height) > options["size"]:
+        summary["warnings"].append(
+            f"Inline image omitted because the existing image exceeds the {options['size']} px edge limit"
+        )
+        data = None
+    return _preview_result(summary, data, budget)
+
+
+def _publish_new_file(staged: Path, destination: Path) -> None:
+    try:
+        os.link(staged, destination)
+    except OSError as error:
+        if os.name != "nt" or getattr(error, "winerror", None) not in (1, 50):
+            raise
+        # Windows rename also fails atomically if the destination exists.
+        os.rename(staged, destination)
+
+
+def _render_preview(options: JsonObject, budget: _InlineBudget) -> JsonObject:
+    format = options["format"]
+    if "output_path" not in options:
+        with tempfile.TemporaryDirectory(prefix="thumbgen-preview-") as temp:
+            stage = Path(temp) / f"preview.{format}"
+            summary = _render_to(stage, options)
+            return _preview_result(summary, _preview_bytes(stage, summary, budget), budget)
+
+    destination = Path(options["output_path"]).absolute()
+    source = Path(options["path"])
+    policy = options["existing"]
+    deadline = time.monotonic() + options["timeout_seconds"] + NATIVE_CLEANUP_GRACE_SECONDS
+    extension = destination.suffix.lower().removeprefix(".")
+    if ("jpeg" if extension == "jpg" else extension) != format:
+        raise ThumbGenError("invalid_request", "Format disagrees with output extension", None)
+    if destination.resolve() == source.resolve():
+        raise ThumbGenError("output_aliases_input", "Output aliases the input file", None)
+    if _existing_output(destination, source):
+        if policy == "error":
+            return _tool_error("output_exists", "Output already exists")
+        if policy == "skip":
+            return _skipped_preview(destination, options, budget, deadline)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the native controller and any scratch files inside our staging directory
+    # so Python owns cleanup even when the controller is killed.
+    with tempfile.TemporaryDirectory(prefix=".thumbgen-mcp-", dir=destination.parent) as temp:
+        stage = Path(temp) / f"preview.{format}"
+        summary = _render_to(stage, options)
+        data = _preview_bytes(stage, summary, budget)
+        if policy == "replace":
+            _existing_output(destination, source)
+            os.replace(stage, destination)
+        else:
+            try:
+                _publish_new_file(stage, destination)
+            except FileExistsError:
+                if policy == "error":
+                    return _tool_error("output_exists", "Output appeared before commit")
+                _existing_output(destination, source)
+                return _skipped_preview(destination, options, budget, deadline)
+        summary["output_path"] = str(destination)
+        return _preview_result(summary, data, budget)
 
 
 def _batch_memory_budget(max_decode_mib: int, workers: int, input_count: int) -> int:
@@ -307,7 +407,7 @@ def _batch_memory_budget(max_decode_mib: int, workers: int, input_count: int) ->
     return min(fixed_reserve + 2 * max_decode_mib, 4096)
 
 
-def _render_batch_previews(options: JsonObject) -> JsonObject:
+def _render_batch_previews(options: JsonObject, budget: _InlineBudget) -> JsonObject:
     inputs = options["inputs"]
     format = options["format"]
     workers = options["workers"]
@@ -342,7 +442,6 @@ def _render_batch_previews(options: JsonObject) -> JsonObject:
         by_id = {row["id"]: row for row in result["results"]}
         items = []
         images = []
-        remaining_bytes = MAX_INLINE_IMAGE_BYTES
         for job in manifest["jobs"]:
             job_id = job["id"]
             row = by_id.get(job_id, {})
@@ -354,16 +453,15 @@ def _render_batch_previews(options: JsonObject) -> JsonObject:
                 item["error"] = error
             items.append(item)
             if options["include_images"] and output.get("status") == "success":
-                byte_size, data = _read_inline_image(outputs[job_id], remaining_bytes)
+                _, data = _read_inline_image(outputs[job_id], budget.remaining)
                 if data is None:
                     item["warnings"].append(
-                        f"Inline image omitted because it exceeds the remaining batch budget of {remaining_bytes} bytes"
+                        f"Inline image omitted because it exceeds the remaining batch budget of {budget.remaining} bytes"
                     )
                     continue
-                remaining_bytes -= byte_size
                 images.extend([
                     {"type": "text", "text": f"{int(job_id) + 1}. {Path(job['input']).name}"},
-                    _image(data, format),
+                    budget.image(data, format),
                 ])
         summary = {key: counts.get(key, 0) for key in ("total", "success", "partial", "failed", "skipped", "cancelled")}
         return {"content": [_text({"summary": summary, "items": items}), *images], "isError": summary["success"] == 0}
@@ -376,7 +474,7 @@ HANDLERS = {
 }
 
 
-def _call_tool(params: JsonObject) -> JsonObject:
+def _call_tool(params: JsonObject, budget: _InlineBudget) -> JsonObject:
     if params.keys() - {"name", "arguments", "_meta"}:
         raise InvalidParams("Unexpected tools/call parameter")
     if "_meta" in params and not isinstance(params["_meta"], dict):
@@ -389,7 +487,7 @@ def _call_tool(params: JsonObject) -> JsonObject:
         raise InvalidParams("Tool arguments must be an object")
     options = _tool_arguments(TOOLS[name]["inputSchema"], arguments)
     try:
-        return HANDLERS[name](options)
+        return HANDLERS[name](options, budget)
     except ThumbGenError as error:
         return _tool_error(error.code, error.message)
     except subprocess.TimeoutExpired:
@@ -422,6 +520,8 @@ class _Session:
             raise InvalidParams("capabilities must be an object")
         if not isinstance(client, dict) or not isinstance(client.get("name"), str) or not client["name"]:
             raise InvalidParams("clientInfo must be an object with a non-empty name")
+        if not isinstance(client.get("version"), str) or not client["version"]:
+            raise InvalidParams("clientInfo.version must be a non-empty string")
         self.protocol_version = (
             version if version in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
         )
@@ -439,19 +539,24 @@ def _response(line: bytes, session: _Session | None = None) -> JsonObject | list
         return _rpc_error(None, -32700, "Parse error")
     if session is None:
         session = _Session()
+    budget = _InlineBudget(MAX_INLINE_IMAGE_BYTES)
     if isinstance(payload, list):
         if not payload:
             return _rpc_error(None, -32600, "Invalid Request")
+        if len(payload) > MAX_JSONRPC_BATCH_SIZE:
+            return _rpc_error(None, -32600, f"Request batch exceeds {MAX_JSONRPC_BATCH_SIZE} entries")
         replies = []
         for request in payload:
-            reply = _dispatch(request, session, in_batch=True)
+            reply = _dispatch(request, session, budget, in_batch=True)
             if reply is not None:
                 replies.append(reply)
         return replies or None
-    return _dispatch(payload, session)
+    return _dispatch(payload, session, budget)
 
 
-def _dispatch(request: Any, session: _Session, *, in_batch: bool = False) -> JsonObject | None:
+def _dispatch(
+    request: Any, session: _Session, budget: _InlineBudget, *, in_batch: bool = False,
+) -> JsonObject | None:
     if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
             or not isinstance(request.get("method"), str)):
         return _rpc_error(None, -32600, "Invalid Request")
@@ -478,7 +583,7 @@ def _dispatch(request: Any, session: _Session, *, in_batch: bool = False) -> Jso
         elif method == "tools/list":
             result = {"tools": list(TOOLS.values())}
         else:
-            result = _call_tool(params)
+            result = _call_tool(params, budget)
     except InvalidParams as error:
         return _rpc_error(request_id, -32602, str(error))
     except Exception:
