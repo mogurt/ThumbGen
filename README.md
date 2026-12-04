@@ -73,6 +73,8 @@ Available as portable archives for **Windows x64** and **Linux x86_64 (`glibc >=
 
 Read OpenEXR (scanline, tiled, multipart and supported Deep), PNG, JPEG, TIFF, WebP, TGA, BMP, Radiance HDR, DPX and supported PSD composites. Write JPEG, PNG and lossy WebP. See the [large-preview guide](docs/en/large-previews.md) for bounded scanline layouts and memory budget settings. Run `thumbgen capabilities --json` to inspect supported formats in your build.
 
+**MCP server.** Run `uvx --from thumbgen-cli thumbgen-mcp` to inspect local images and render previews in Claude Code, Cursor or Claude Desktop. [MCP setup →](docs/en/mcp.md)
+
 ## Quick start
 
 Install the prebuilt binary wheel from [PyPI](https://pypi.org/project/thumbgen-cli/) (`pip install thumbgen-cli`), or download the standalone archive for your platform from [GitHub Releases](https://github.com/mogurt/ThumbGen/releases/latest) when deploying without Python (extract the complete `ThumbGen` folder and keep `bin/` with its bundled shared libraries). [Installation guide →](docs/en/installation.md)

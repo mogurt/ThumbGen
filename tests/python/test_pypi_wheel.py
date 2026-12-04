@@ -62,6 +62,16 @@ def assert_record(test, wheel):
         test.assertEqual((digest, size), ("sha256=" + expected, str(len(contents))), name)
 
 
+def assert_entry_points(test, wheel, version):
+    entry_points = f"thumbgen_cli-{version}.dist-info/entry_points.txt"
+    test.assertEqual(
+        wheel.read(entry_points),
+        b"[console_scripts]\nthumbgen = thumbgen_cli._cli:main\nthumbgen-mcp = thumbgen_cli._mcp:main\n",
+    )
+    test.assertIn("thumbgen_cli/_mcp.py", wheel.namelist())
+    test.assertIn("thumbgen_cli/mcp.py", wheel.namelist())
+
+
 class SyntheticWheels(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -73,12 +83,12 @@ class SyntheticWheels(unittest.TestCase):
         self.dist = self.directory / "dist"
 
     def make_archives(self, *, windows_version="1.2.3", linux_version="1.2.3", needed="libOpenImageIO.so.3.2",
-                      target="./libOpenImageIO.so.3.2.1"):
+                      target="./libOpenImageIO.so.3.2.1", windows_commit="a" * 40, linux_commit="a" * 40):
         self.common = {
             "LICENSE": b"license\n",
             "NOTICE": b"notice\n",
             "README.txt": b"readme\n",
-            "DEPENDENCIES.json": json.dumps({"version": windows_version}).encode(),
+            "DEPENDENCIES.json": json.dumps({"version": windows_version, "commit": windows_commit}).encode(),
             "licenses/codec/LICENSE": b"codec license\n",
             "provenance/source.json": b"{}\n",
             "share/ThumbGen/default.txt": b"settings\n",
@@ -90,7 +100,7 @@ class SyntheticWheels(unittest.TestCase):
         with tarfile.open(self.linux, "w:gz") as tar_archive:
             for name, data in {
                 **self.common,
-                "DEPENDENCIES.json": json.dumps({"version": linux_version}).encode(),
+                "DEPENDENCIES.json": json.dumps({"version": linux_version, "commit": linux_commit}).encode(),
                 "bin/thumbgen": elf_fixture(needed, "libm.so.6"),
                 "lib/libOpenImageIO.so.3.2.1": self.library,
                 "lib/libjpeg.so.8": elf_fixture("libc.so.6"),
@@ -133,8 +143,7 @@ class SyntheticWheels(unittest.TestCase):
                 self.assertIsNone(metadata["Requires-Dist"])
                 self.assertEqual(metadata["Description-Content-Type"], "text/markdown")
                 self.assertEqual(metadata.get_payload(), (SOURCE / "README.md").read_text(encoding="utf-8"))
-                self.assertEqual(wheel.read(dist_info + "entry_points.txt"),
-                                 b"[console_scripts]\nthumbgen = thumbgen_cli._cli:main\n")
+                assert_entry_points(self, wheel, "1.2.3")
                 wheel_info = BytesParser(policy=policy.default).parsebytes(wheel.read(dist_info + "WHEEL"))
                 self.assertEqual(wheel_info["Root-Is-Purelib"], "false")
                 platforms = ("win_amd64",) if path == windows else builder.LINUX_TAGS
@@ -169,6 +178,29 @@ class SyntheticWheels(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "DEPENDENCIES.json version"):
                     self.build()
 
+    def test_commit_matches_both_archives(self):
+        self.make_archives()
+        command = [
+            sys.executable, str(SOURCE / "build_wheels.py"), "--version", "1.2.3", "--commit", "a" * 40,
+            "--windows-zip", str(self.windows), "--linux-tar", str(self.linux),
+            "--sha256sums", str(self.sums), "--output-dir", str(self.dist),
+        ]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(list(self.dist.glob("*.whl"))), 2)
+
+    def test_commit_mismatch_in_either_archive_rejects_both_wheels(self):
+        for system in ("windows", "linux"):
+            with self.subTest(platform=system):
+                self.make_archives(**{f"{system}_commit": "b" * 40})
+                with self.assertRaisesRegex(ValueError, "DEPENDENCIES.json commit .* does not match"):
+                    builder.build_wheels("v1.2.3", self.windows, self.linux, self.sums, self.dist, commit="a" * 40)
+                self.assertFalse(self.dist.exists())
+
+    def test_commit_rejects_non_full_sha(self):
+        with self.assertRaisesRegex(ValueError, "Commit must be a 40-hex SHA"):
+            builder.build_wheels("v1.2.3", self.windows, self.linux, self.sums, self.dist, commit="abc123")
+
     def test_missing_non_system_needed_library_is_rejected(self):
         self.make_archives(needed="libstdc++.so.6")
         with self.assertRaisesRegex(ValueError, r"Missing bundled ELF dependency: .*libstdc\+\+\.so\.6"):
@@ -180,17 +212,27 @@ class SyntheticWheels(unittest.TestCase):
             self.build()
 
 
-@unittest.skipUnless(ARCHIVE_DIR, "Set THUMBGEN_RELEASE_ARCHIVE_DIR to the v0.1.8 release assets")
+@unittest.skipUnless(ARCHIVE_DIR, "Set THUMBGEN_RELEASE_ARCHIVE_DIR to the release assets")
 class RealReleaseWheels(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         archive_dir = Path(ARCHIVE_DIR)
-        cls.linux_tar = archive_dir / "thumbgen-0.1.8-linux-x86_64-glibc217.tar.gz"
+        cls.version = os.environ.get("THUMBGEN_RELEASE_VERSION", "").removeprefix("v")
+        if not cls.version:
+            cls.version = next(
+                (version for version in ("0.1.9", "0.1.8")
+                 if (archive_dir / f"thumbgen-{version}-windows-x64.zip").is_file()
+                 and (archive_dir / f"thumbgen-{version}-linux-x86_64-glibc217.tar.gz").is_file()),
+                "",
+            )
+        if not cls.version:
+            raise ValueError(f"No v0.1.8 or v0.1.9 archive pair in {archive_dir}")
+        cls.linux_tar = archive_dir / f"thumbgen-{cls.version}-linux-x86_64-glibc217.tar.gz"
         temporary = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temporary.cleanup)
         cls.directory = Path(temporary.name)
         cls.windows, cls.linux = builder.build_wheels(
-            "v0.1.8", archive_dir / "thumbgen-0.1.8-windows-x64.zip",
+            f"v{cls.version}", archive_dir / f"thumbgen-{cls.version}-windows-x64.zip",
             cls.linux_tar, archive_dir / "SHA256SUMS", cls.directory,
         )
 
@@ -209,14 +251,16 @@ class RealReleaseWheels(unittest.TestCase):
         wheel = self.windows if windows else self.linux
         subprocess.run([str(python), "-m", "pip", "install", "--no-index", "--no-deps", str(wheel)],
                        check=True, timeout=120, env=env, cwd=self.directory)
-        subprocess.run([str(python), str(SMOKE), "--version", "0.1.8"],
+        subprocess.run([str(python), str(SMOKE), "--version", self.version],
                        check=True, timeout=120, env=env, cwd=self.directory)
 
     def test_real_release_record_and_dependency_closure(self):
         with zipfile.ZipFile(self.windows) as windows:
             assert_record(self, windows)
+            assert_entry_points(self, windows, self.version)
         with zipfile.ZipFile(self.linux) as linux, tarfile.open(self.linux_tar, "r:gz") as original:
             assert_record(self, linux)
+            assert_entry_points(self, linux, self.version)
             names = set(linux.namelist())
             libs = {name for name in names if name.startswith(RUNTIME + "lib/")}
             expected = set()

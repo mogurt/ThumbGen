@@ -73,6 +73,8 @@ PNG、JPEG、TIFF、WebP、TGA、BMP、Radiance HDR、DPX 及受支持的 PSD �
 
 可读取 OpenEXR（扫描线、分块、多 part 及受支持的 Deep）、PNG、JPEG、TIFF、WebP、TGA、BMP、Radiance HDR、DPX 和受支持的 PSD 合成图，输出 JPEG、PNG 和有损 WebP。支持有界解码的布局与预算设置见[大图预览](docs/large-previews.md)。可用 `thumbgen capabilities --json` 查看当前程序的格式支持。
 
+**MCP 服务。** 运行 `uvx --from thumbgen-cli thumbgen-mcp`，可在 Claude Code、Cursor 或 Claude Desktop 中检查本地图像并生成预览。[MCP 配置 →](docs/mcp.md)
+
 ## 快速开始
 
 在已有 Python 的环境中可直接从 [PyPI](https://pypi.org/project/thumbgen-cli/) 安装预编译包（`pip install thumbgen-cli`）；在无 Python 环境部署时，从 [GitHub Releases](https://github.com/mogurt/ThumbGen/releases/latest) 下载对应平台压缩包并完整解压 `ThumbGen` 目录即可（请保留目录内的动态库）。[安装说明 →](docs/installation.md)

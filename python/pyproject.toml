@@ -31,3 +31,4 @@ Issues = "https://github.com/mogurt/ThumbGen/issues"
 
 [project.scripts]
 thumbgen = "thumbgen_cli._cli:main"
+thumbgen-mcp = "thumbgen_cli._mcp:main"
