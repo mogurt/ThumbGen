@@ -76,6 +76,8 @@ PNG、JPEG、TIFF、WebP、TGA、BMP、Radiance HDR、DPX 及受支持的 PSD �
 
 ## MCP 服务
 
+[![ThumbGen MCP server](https://glama.ai/mcp/servers/mogurt/ThumbGen/badges/score.svg)](https://glama.ai/mcp/servers/mogurt/ThumbGen)
+
 ThumbGen 内置零依赖 stdio MCP 服务（`thumbgen-mcp`），提供 `inspect_image`、`render_preview` 与 `render_batch_previews` 三个工具，让 Claude Code、Cursor、Claude Desktop 等客户端直接读取 EXR / HDR / Cryptomatte / Deep EXR / PSD 元数据并查看经 OCIO 管理的 PNG 预览图。
 
 ```json

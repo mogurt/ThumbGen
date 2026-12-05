@@ -76,6 +76,8 @@ Read OpenEXR (scanline, tiled, multipart and supported Deep), PNG, JPEG, TIFF, W
 
 ## MCP server
 
+[![ThumbGen MCP server](https://glama.ai/mcp/servers/mogurt/ThumbGen/badges/score.svg)](https://glama.ai/mcp/servers/mogurt/ThumbGen)
+
 ThumbGen includes a zero-dependency stdio MCP server (`thumbgen-mcp`) exposing `inspect_image`, `render_preview`, and `render_batch_previews` so Claude Code, Cursor, Claude Desktop, and other MCP clients can inspect EXR/HDR/Cryptomatte/Deep EXR/PSD files and view OCIO-managed PNG previews directly.
 
 ```json
