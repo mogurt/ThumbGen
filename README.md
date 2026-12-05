@@ -1,6 +1,6 @@
 # ThumbGen
 
-[简体中文](README.zh-CN.md) · [Releases](https://github.com/mogurt/ThumbGen/releases/latest) · [Documentation](docs/en/README.md) · [CLI reference](docs/en/cli.md)
+[简体中文](README.zh-CN.md) · [Releases](https://github.com/mogurt/ThumbGen/releases/latest) · [Documentation](docs/en/README.md) · [CLI reference](docs/en/cli.md) · [MCP server](docs/en/mcp.md)
 
 [![Release](https://img.shields.io/github/v/release/mogurt/ThumbGen?label=release)](https://github.com/mogurt/ThumbGen/releases/latest)
 [![PyPI](https://img.shields.io/pypi/v/thumbgen-cli?label=pypi)](https://pypi.org/project/thumbgen-cli/)
@@ -34,6 +34,7 @@ For production workflows that need both high batch throughput and accurate acces
 | **[Cryptomatte](docs/en/cryptomatte.md)** | Stable-color overviews of Cryptomatte IDs and coverage, including multi-part EXRs |
 | **[Deep EXR](docs/en/public-deep.md)** | Opt-in flattening and opacity previews of supported Deep EXRs within memory budgets |
 | **[Z depth & AOVs](docs/en/data-preview.md)** | Fixed-range grayscale depth, normal, vector and integer ID previews consistent across sequences |
+| **[MCP server](docs/en/mcp.md)** | Zero-dependency stdio MCP server (`thumbgen-mcp`) so AI agents can inspect EXR/HDR/Cryptomatte metadata and view OCIO previews |
 
 Standard PNG, JPEG, TIFF, WebP, TGA, BMP, Radiance HDR, DPX and merged PSD composites work too, with alpha, EXIF orientation, multipart and channel selection. Integrating with pipeline scripts? Read file-by-file progress and structured diagnostics as JSONL.
 
@@ -73,7 +74,22 @@ Available as portable archives for **Windows x64** and **Linux x86_64 (`glibc >=
 
 Read OpenEXR (scanline, tiled, multipart and supported Deep), PNG, JPEG, TIFF, WebP, TGA, BMP, Radiance HDR, DPX and supported PSD composites. Write JPEG, PNG and lossy WebP. See the [large-preview guide](docs/en/large-previews.md) for bounded scanline layouts and memory budget settings. Run `thumbgen capabilities --json` to inspect supported formats in your build.
 
-**MCP server.** Run `uvx --from thumbgen-cli thumbgen-mcp` to inspect local images and render previews in Claude Code, Cursor or Claude Desktop. [MCP setup →](docs/en/mcp.md)
+## MCP server
+
+ThumbGen includes a zero-dependency stdio MCP server (`thumbgen-mcp`) exposing `inspect_image`, `render_preview`, and `render_batch_previews` so Claude Code, Cursor, Claude Desktop, and other MCP clients can inspect EXR/HDR/Cryptomatte/Deep EXR/PSD files and view OCIO-managed PNG previews directly.
+
+```json
+{
+  "mcpServers": {
+    "thumbgen": {
+      "command": "uvx",
+      "args": ["--from", "thumbgen-cli", "thumbgen-mcp"]
+    }
+  }
+}
+```
+
+See the [MCP setup guide](docs/en/mcp.md) for full client configs, tool parameters, and OCIO/AOV examples.
 
 ## Quick start
 

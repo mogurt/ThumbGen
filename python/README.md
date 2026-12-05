@@ -22,6 +22,8 @@ The installed package also supports `python -m thumbgen_cli`.
 
 ## MCP server
 
+<!-- mcp-name: io.github.mogurt/thumbgen-cli -->
+
 Run `uvx --from thumbgen-cli thumbgen-mcp` or use the installed `thumbgen-mcp`
 command to inspect local images and render previews from an MCP client.
 See the [MCP setup guide](https://mogurt.github.io/ThumbGen/mcp).

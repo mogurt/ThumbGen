@@ -7,7 +7,7 @@ readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
 license = {text = "Apache-2.0"}
-keywords = ["openexr", "exr", "opencolorio", "ocio", "aces", "cryptomatte", "openimageio", "vfx", "thumbnail", "hdr", "psd"]
+keywords = ["openexr", "exr", "opencolorio", "ocio", "aces", "cryptomatte", "openimageio", "vfx", "thumbnail", "hdr", "psd", "mcp", "model-context-protocol"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",

@@ -1,6 +1,6 @@
 # ThumbGen
 
-[English](README.md) · [下载发行版](https://github.com/mogurt/ThumbGen/releases/latest) · [文档目录](docs/README.md) · [CLI 参考](docs/cli.md)
+[English](README.md) · [下载发行版](https://github.com/mogurt/ThumbGen/releases/latest) · [文档目录](docs/README.md) · [CLI 参考](docs/cli.md) · [MCP 服务](docs/mcp.md)
 
 [![Release](https://img.shields.io/github/v/release/mogurt/ThumbGen?label=release)](https://github.com/mogurt/ThumbGen/releases/latest)
 [![PyPI](https://img.shields.io/pypi/v/thumbgen-cli?label=pypi)](https://pypi.org/project/thumbgen-cli/)
@@ -34,6 +34,7 @@ ThumbGen 是面向影视视效（VFX）、动画与游戏制作管线的独立�
 | **[Cryptomatte](docs/cryptomatte.md)** | 将 Cryptomatte 的 ID 与 coverage 转成稳定配色的总览，支持跨 part EXR |
 | **[Deep EXR](docs/public-deep.md)** | 在内存预算内显式展平受支持的 Deep EXR 或生成不透明度预览 |
 | **[Z 深度与 AOV](docs/data-preview.md)** | 按固定范围生成灰度深度、法线、矢量与整数 ID 预览，保持序列帧映射一致 |
+| **[MCP 服务](docs/mcp.md)** | 零依赖 stdio MCP 服务（`thumbgen-mcp`），让 AI 编码代理直接读取 EXR/HDR/Cryptomatte 元数据并查看 OCIO 预览图 |
 
 PNG、JPEG、TIFF、WebP、TGA、BMP、Radiance HDR、DPX 及受支持的 PSD 合成图同样支持；保留 Alpha 透明度、EXIF 方向、多 part 和多通道选层。需要接入脚本时，直接读取逐文件的 JSONL 进度和结构化结果。
 
@@ -73,7 +74,22 @@ PNG、JPEG、TIFF、WebP、TGA、BMP、Radiance HDR、DPX 及受支持的 PSD �
 
 可读取 OpenEXR（扫描线、分块、多 part 及受支持的 Deep）、PNG、JPEG、TIFF、WebP、TGA、BMP、Radiance HDR、DPX 和受支持的 PSD 合成图，输出 JPEG、PNG 和有损 WebP。支持有界解码的布局与预算设置见[大图预览](docs/large-previews.md)。可用 `thumbgen capabilities --json` 查看当前程序的格式支持。
 
-**MCP 服务。** 运行 `uvx --from thumbgen-cli thumbgen-mcp`，可在 Claude Code、Cursor 或 Claude Desktop 中检查本地图像并生成预览。[MCP 配置 →](docs/mcp.md)
+## MCP 服务
+
+ThumbGen 内置零依赖 stdio MCP 服务（`thumbgen-mcp`），提供 `inspect_image`、`render_preview` 与 `render_batch_previews` 三个工具，让 Claude Code、Cursor、Claude Desktop 等客户端直接读取 EXR / HDR / Cryptomatte / Deep EXR / PSD 元数据并查看经 OCIO 管理的 PNG 预览图。
+
+```json
+{
+  "mcpServers": {
+    "thumbgen": {
+      "command": "uvx",
+      "args": ["--from", "thumbgen-cli", "thumbgen-mcp"]
+    }
+  }
+}
+```
+
+完整客户端配置、工具参数与 OCIO/AOV 示例见 [MCP 配置指南](docs/mcp.md)。
 
 ## 快速开始
 

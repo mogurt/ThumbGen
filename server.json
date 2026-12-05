@@ -1,0 +1,38 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.mogurt/thumbgen-cli",
+  "title": "ThumbGen",
+  "description": "Inspect OpenEXR, Cryptomatte, Deep EXR, HDR, and PSD images and render OCIO-managed previews.",
+  "version": "0.1.9",
+  "websiteUrl": "https://mogurt.github.io/ThumbGen/mcp",
+  "repository": {
+    "url": "https://github.com/mogurt/ThumbGen",
+    "source": "github",
+    "id": "1445301127"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "thumbgen-cli",
+      "version": "0.1.9",
+      "runtimeHint": "uvx",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--from",
+          "value": "thumbgen-cli==0.1.9"
+        }
+      ],
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "thumbgen-mcp"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
